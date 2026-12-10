@@ -1,0 +1,207 @@
+# Streaming Tech Azure MCP
+
+Connect an MCP client to one or more Azure subscriptions over stateless Streamable HTTP. Private RSA certificate PEM files stay inside the container in a read-only configuration directory; agents open explicit subscription-bound sessions verified against Azure Resource Manager (ARM), run read-only queries from a reviewed GET-only operation catalogue, and stream large result sets to private JSONL files for local inspection.
+
+The service runs in Docker as a non-root user with a read-only root filesystem, enforces credential and URL redaction across tool results, exports and logs, and requires no Azure CLI, `DefaultAzureCredential` or ambient credentials inside the agent container.
+
+## Requirements
+
+- Docker Engine with Docker Compose.
+- A Microsoft Entra application and service principal with a read-only Azure RBAC role assignment (including `Microsoft.Resources/subscriptions/read`) and a matching RSA certificate/private-key PEM file for each target subscription.
+- An MCP client supporting Streamable HTTP.
+- Outbound HTTPS access to `login.microsoftonline.com` and `management.azure.com`, plus GHCR (or PyPI for source builds).
+
+## Why it exists
+
+Microsoft publishes the official [Azure MCP Server](https://learn.microsoft.com/en-us/azure/developer/ai/azure-mcp-server) in [microsoft/mcp](https://github.com/microsoft/mcp/tree/main/servers/Azure.Mcp.Server). That project is well suited to interactive developer workstations using local Azure CLI (`az login`) or IDE credentials and broad read/write workflows across Azure services.
+
+Streaming Tech Azure MCP exists for a different operational model: running containerised coding agents across multiple Azure subscriptions with strict read-only ARM guarantees, zero ambient credentials inside the agent container, and explicit subscription verification before every read.
+
+| Dimension | Streaming Tech Azure MCP | Official Azure MCP Server (`microsoft/mcp`) |
+| --- | --- | --- |
+| **Credential isolation** | **Pro:** RSA PEM files are mounted read-only only inside the sidecar; `DefaultAzureCredential`, `az login`, Managed Identity and env-var credentials are disabled, and bearer tokens, receiver webhook URLs, signed URLs and container secrets are redacted from responses, exports and logs. | **Con (local stdio):** Typically runs in the client/developer environment using `DefaultAzureCredential` (`az login`, IDE/CLI credential caches or ambient environment variables). |
+| **Read-only enforcement & safety** | **Pro:** Enforces a reviewed, GET-only ARM catalogue with strict path/query/nextLink validation. Resource mutations, secret/data-plane reads (Key Vault secrets, storage keys, registry passwords), CLI execution, redirects and arbitrary URLs are rejected before contacting Azure. | **Mixed:** Offers broad read and write tooling across Azure services and data planes; safety relies on configuring namespaces, modes and Azure RBAC carefully for each client. |
+| **Multi-subscription safety** | **Pro:** Every query requires an explicit `session_id` returned by `azure_open_session(profile)` and verified against ARM's subscription and tenant IDs. Multiple subscriptions stay open concurrently without colliding, and continuation tokens are bound to identity, subscription, operation and parameters. | **Con:** Local workflows often rely on an active default Azure CLI subscription unless callers remember to specify subscription arguments on every request. |
+| **Large datasets & container logs** | **Pro:** Bounded `inline`, `paginated` and `file` modes stream multi-gigabyte results page-at-a-time to private `0600` JSONL files (up to 4 GiB), while container logs are locally capped at 1–200 lines and 32 KiB after pre-truncation secret redaction. | **Con:** Responses return inline through MCP tool output, which can truncate or saturate model context windows on large inventories. |
+| **Deployment & client support** | **Pro:** Single hardened, multi-architecture (AMD64/ARM64) Streamable HTTP Docker container compatible with any HTTP-capable MCP client (Codex, Claude Code, Antigravity, etc.) with stateless reconnects across restarts and 30-day certificate expiry warnings. | **Mixed:** Distributed primarily as local stdio packages (`@azure/mcp`, NuGet, PyPI) designed around developer workstations and IDE extensions. |
+| **Authentication methods** | **Con:** Intentionally supports only Microsoft Entra service-principal RSA PEM certificates against Azure Public Cloud (`login.microsoftonline.com` / `management.azure.com`). No interactive `az login`, Managed Identity or sovereign clouds. | **Pro:** Supports `DefaultAzureCredential` (`az login`, Managed Identity, Visual Studio/VS Code credentials, workload identity) and broader Azure cloud integration. |
+| **Tool surface & writes** | **Con:** Intentionally limited to the reviewed read-only ARM infrastructure reporting catalogue; no resource creation/updates, no data-plane operations and no Bicep/deployment assistants. | **Pro:** Covers a wide set of Azure services, data-plane queries, resource management and interactive Azure development workflows. |
+
+Choose the official Azure MCP Server when you want interactive workstation workflows, `az login` convenience, data-plane tooling or resource writes. Choose Streaming Tech Azure MCP when you run containerised or multi-subscription agents that need strict credential isolation, enforced read-only ARM reporting, explicit subscription attribution and bounded JSONL exports.
+
+## Configure Azure authentication
+
+The container reads configuration exclusively from `/config/.azure/profiles.toml` and `/config/.azure/certificates/*.pem` (mounted read-only). `DefaultAzureCredential`, Azure CLI caches, Managed Identity and `AZURE_*` authentication environment variables are never used.
+
+If you do not already have a Microsoft Entra application, read-only custom RBAC role and matching RSA certificate PEM, follow the [optional Azure identity and role setup guide](docs/azure-setup.md) first. Otherwise, no Azure resource creation or certificate upload is needed.
+
+### 1. Create the dedicated Azure configuration directory
+
+Create a private host directory (for example `/etc/azure-mcp/.azure` or `~/.config/azure-mcp/.azure`) owned by UID/GID `1000` with `chmod 700` on directories and `chmod 600` on private files:
+
+```bash
+mkdir -p /path/to/private/.azure
+cd /path/to/private/.azure
+umask 077
+mkdir -p certificates
+touch profiles.toml
+chmod 700 . certificates
+chmod 600 profiles.toml
+```
+
+### 2. Define subscription profiles in `profiles.toml`
+
+Each `[profiles.<name>]` section selects one subscription. Using the subscription name for both the profile name and its PEM filename keeps multi-subscription configurations easy to audit:
+
+```toml
+[profiles.dev-subscription]
+tenant_id = "11111111-1111-1111-1111-111111111111"
+client_id = "22222222-2222-2222-2222-222222222222"
+subscription_id = "33333333-3333-3333-3333-333333333333"
+certificate = "dev-subscription.pem"
+
+[profiles.production-subscription]
+tenant_id = "11111111-1111-1111-1111-111111111111"
+client_id = "22222222-2222-2222-2222-222222222222"
+subscription_id = "44444444-4444-4444-4444-444444444444"
+certificate = "production-subscription.pem"
+```
+
+Copy each combined certificate and unencrypted RSA private-key PEM into `certificates/<name>.pem` with mode `0600`. Azure cannot export private keys after upload; obtain the PEM from its original creation location or your secure backup.
+
+Subscriptions in the same tenant can share an application and certificate: reuse the same `tenant_id` and `client_id`, copy the matching PEM under each subscription's filename, and ensure the service principal holds the chosen read-only role assignment (including `Microsoft.Resources/subscriptions/read`) on each subscription.
+
+To look up existing subscription, tenant and application IDs with Azure CLI:
+
+```bash
+az account list --refresh \
+  --query '[].{subscription:name,subscription_id:id,tenant_id:tenantId}' -o table
+az ad app list --all --query '[].{application:displayName,client_id:appId}' -o table
+```
+
+Profile validation rules:
+
+- Every profile must specify exact UUIDs for `tenant_id`, `client_id` and `subscription_id`, plus a `.pem` filename inside `certificates/` (no path traversal, symlinks or extra keys).
+- Each PEM must contain an unencrypted RSA private key whose public key matches the embedded X.509 certificate, and the certificate's `not_valid_before` date must have passed.
+- Profiles and certificates reload automatically on `azure_list_profiles` and `azure_open_session` without restarting the container. Existing sessions keep an immutable snapshot of the certificate loaded when they were opened.
+
+### Renew a certificate
+
+Profile discovery, session metadata and read responses report each local PEM's expiry date and remaining days. Starting 30 days before expiry, tool responses include structured `CERTIFICATE_EXPIRING` warnings with renewal steps; once expired, profiles remain discoverable while opening sessions or running reads returns `CERTIFICATE_EXPIRED`. Follow [certificate renewal](docs/azure-setup.md#renew-a-certificate) to generate and append a replacement certificate without recreating the Entra application or RBAC role assignments.
+
+## Configure Docker
+
+Use the image `ghcr.io/streaming-tech/azure-mcp:latest`, published from [Streaming-Tech/azure-mcp](https://github.com/Streaming-Tech/azure-mcp).
+
+Create a writable export directory owned by UID/GID `1000` (`mkdir -m 700 -p /path/to/exports`) and a `.env` file next to your Compose file:
+
+```dotenv
+AZURE_MCP_CONFIG_DIR=/path/to/private/.azure
+AZURE_MCP_EXPORT_DIR=/path/to/exports
+AZURE_MCP_CLIENT_EXPORT_DIR=/tmp/azure-mcp
+PORT=8000
+```
+
+Set `AZURE_MCP_CLIENT_EXPORT_DIR` to the path where your MCP client sees the mounted export directory (for example `/tmp/azure-mcp` if both containers mount it there, or `/path/to/exports` when the client runs directly on the host).
+
+Keep `.env` and `AZURE_MCP_CONFIG_DIR` private and outside source control (`chmod 600 .env`).
+
+### Run on a Docker host
+
+Use [docker-compose.yml](docker-compose.yml) when your MCP client runs on the host. It publishes the port on loopback so your host agent can connect to **`http://127.0.0.1:8000/mcp`**.
+
+```bash
+docker compose up -d
+```
+
+### Run as a sidecar
+
+Use [docker-compose.sidecar.yml](docker-compose.sidecar.yml) when your agent runs in a Docker stack. Attach the agent to the template's private `mcp` network, mount the shared export directory into the agent container, and connect to **`http://azure-mcp:8000/mcp`**. The template sets `hostname: azure-mcp` so DNS rebinding protection accepts the service DNS name.
+
+```bash
+docker compose -f docker-compose.sidecar.yml up -d
+```
+
+If your Compose stack uses a different service DNS name without matching `hostname`, add that name to `AZURE_MCP_ALLOWED_HOSTS` (for example `AZURE_MCP_ALLOWED_HOSTS=azure:8000`).
+
+The endpoint trusts connected clients. Keep access on loopback or a private agent network; use an authenticated TLS gateway for access from another host.
+
+## Configuration
+
+Configuration is read at startup (except `profiles.toml` and certificates under `/config/.azure`, which reload when listing profiles or opening sessions). Recreate the container after changing environment variables.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `PORT` | `8000` | HTTP listening port (`1`–`65535`); Compose templates use it for host mapping and health |
+| `AZURE_MCP_ALLOWED_HOSTS` | Unset | Optional comma-separated extra `host` or `host:port` values allowed by DNS rebinding protection |
+| `AZURE_MCP_CLIENT_EXPORT_DIR` | `/tmp/azure-mcp` | Absolute path prefix reported to clients in `file.path` metadata for JSONL exports |
+| `AZURE_MCP_MAX_SESSIONS` | `10` | Maximum simultaneous active subscription sessions (`1`–`100`) |
+| `AZURE_MCP_SESSION_IDLE_TIMEOUT` | `3600` | Idle session expiry in seconds (`1`–`604800`) |
+| `AZURE_MCP_QUERY_MAX_RESULTS` | `500` | Default primary result limit per query (`1`–`10000000`) |
+| `AZURE_MCP_RESPONSE_MAX_BYTES` | `1048576` | Default inline byte budget (`1`–`16777216`) |
+| `AZURE_MCP_REQUEST_TIMEOUT` | `30` | Per-query ARM read timeout and pagination budget in seconds (`1`–`300`) |
+| `AZURE_MCP_MAX_CONCURRENCY` | `4` | Maximum concurrent ARM queries (`1`–`32`) |
+| `AZURE_MCP_BATCH_MAX_CALLS` | `20` | Maximum requests per `azure_batch_call` (`1`–`100`) |
+| `AZURE_MCP_EXPORT_RETENTION` | `86400` | Export file retention in seconds before automatic cleanup (`1`–`2592000`) |
+
+## Connect and verify
+
+Add the appropriate `/mcp` URL to your client's Streamable HTTP configuration. For a client running on the Docker host, a typical entry is:
+
+```json
+{
+  "mcpServers": {
+    "azure": {
+      "url": "http://127.0.0.1:8000/mcp"
+    }
+  }
+}
+```
+
+Client configuration formats vary; use `http://azure-mcp:8000/mcp` when the client runs on the sidecar Docker network.
+
+1. Check container status with `docker compose ps` and request `curl --fail http://127.0.0.1:8000/health`. HTTP 200 reports `{"status": "ok"}`.
+2. Connect through your MCP client and call `azure_list_profiles` to confirm your configured subscription profiles and certificate expiry statuses are discovered.
+3. Call `azure_open_session(profile)` and verify the returned `tenant_id`, `client_id`, `subscription_id` and `subscription_name`.
+4. Run a small read such as `azure_list_services` or `azure_call` with `service: "subscriptions"`, `operation: "get"`.
+
+For a sidecar deployment, check `/health` from the shared client network; the example also provides a Docker health check. Inspect startup errors with `docker compose logs --tail 50 azure-mcp`.
+
+## Tools and troubleshooting
+
+Connected agents receive server instructions and ten tools covering profile discovery, offline RBAC permission auditing, session lifecycle, offline catalogue discovery, single reads and bounded batch reads. See the [tools guide](docs/tools.md) for input contracts, output modes, log bounds and error codes.
+
+| Symptom | Check |
+| --- | --- |
+| Startup fails | Verify `/config/.azure/profiles.toml` and `certificates/*.pem` are valid, non-symlink files readable by UID/GID `1000`, and `/tmp/azure-mcp` is writable by UID/GID `1000` |
+| `CONFIGURATION_ERROR` | Confirm `profiles.toml` uses valid UUIDs, no extra keys, an unencrypted RSA private key matching the certificate, and a valid `not_valid_before` date |
+| `AUTHENTICATION_ERROR` | Check `tenant_id` and `client_id`, verify the public certificate is uploaded to the Entra app, and confirm outbound HTTPS to `login.microsoftonline.com` |
+| `AZURE_ERROR` with `http_status: 403` | The Entra service principal lacks Azure RBAC permission for that ARM operation; verify role assignments including `Microsoft.Resources/subscriptions/read` |
+| `CERTIFICATE_EXPIRING` / `CERTIFICATE_EXPIRED` | Follow [certificate renewal](docs/azure-setup.md#renew-a-certificate), then close and reopen affected sessions |
+| `SESSION_NOT_FOUND` / `SESSION_EXPIRED` | Reopen the explicitly selected profile with `azure_open_session` and verify its subscription identity |
+| `421 Misdirected Request` / Host error | Match container `hostname` to the Compose service name or set `AZURE_MCP_ALLOWED_HOSTS` |
+| `RESPONSE_LIMIT` | Reduce `max_results`, narrow filters, use `output="paginated"`, or use `output="file"` to stream JSONL to the shared export directory |
+
+## Build and development
+
+Docker is the development environment. Run these commands from the project directory:
+
+```bash
+docker build --target test -t azure-mcp:test .
+docker build --target runtime -t ghcr.io/streaming-tech/azure-mcp:latest .
+```
+
+The test target runs Ruff formatting, Ruff linting and pytest (including synthetic certificates, mocked ARM responses, catalogue/redaction checks, HTTP boundary SSE streaming and real local HTTP restart recovery) as the non-root runtime user. The runtime target verifies the application imports cleanly as that user.
+
+For local Python iteration with `uv`:
+
+```bash
+uv sync --locked
+uv run --locked ruff format --check .
+uv run --locked ruff check .
+uv run --locked pytest -q
+```
+
+## Licence
+
+Copyright 2026 Streaming Tech. Licensed under the [Functional Source License, Version 1.1, Apache 2.0 Future License](LICENSE.md). Each version becomes available under Apache 2.0 two years after its release. Dependencies retain their respective licences.

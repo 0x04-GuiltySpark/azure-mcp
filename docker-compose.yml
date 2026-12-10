@@ -1,0 +1,42 @@
+# Prepare dedicated Azure profiles.toml, RSA PEM certificates and a writable export directory, then configure .env.
+# docker compose up -d
+services:
+  azure-mcp:
+    image: ghcr.io/streaming-tech/azure-mcp:latest
+    restart: unless-stopped
+    user: '1000:1000'
+    env_file: .env
+    environment:
+      PORT: ${PORT:-8000}
+      AZURE_MCP_CLIENT_EXPORT_DIR: ${AZURE_MCP_CLIENT_EXPORT_DIR:-/tmp/azure-mcp}
+      AZURE_MCP_ALLOWED_HOSTS: ${AZURE_MCP_ALLOWED_HOSTS:-}
+      AZURE_MCP_MAX_SESSIONS: ${AZURE_MCP_MAX_SESSIONS:-10}
+      AZURE_MCP_SESSION_IDLE_TIMEOUT: ${AZURE_MCP_SESSION_IDLE_TIMEOUT:-3600}
+      AZURE_MCP_QUERY_MAX_RESULTS: ${AZURE_MCP_QUERY_MAX_RESULTS:-500}
+      AZURE_MCP_RESPONSE_MAX_BYTES: ${AZURE_MCP_RESPONSE_MAX_BYTES:-1048576}
+      AZURE_MCP_REQUEST_TIMEOUT: ${AZURE_MCP_REQUEST_TIMEOUT:-30}
+      AZURE_MCP_MAX_CONCURRENCY: ${AZURE_MCP_MAX_CONCURRENCY:-4}
+      AZURE_MCP_BATCH_MAX_CALLS: ${AZURE_MCP_BATCH_MAX_CALLS:-20}
+      AZURE_MCP_EXPORT_RETENTION: ${AZURE_MCP_EXPORT_RETENTION:-86400}
+    ports:
+      - '127.0.0.1:${PORT:-8000}:${PORT:-8000}'
+    volumes:
+      - ${AZURE_MCP_CONFIG_DIR:?Set AZURE_MCP_CONFIG_DIR in .env}:/config/.azure:ro
+      - ${AZURE_MCP_EXPORT_DIR:?Set AZURE_MCP_EXPORT_DIR in .env}:/tmp/azure-mcp
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      test:
+        - CMD
+        - /app/.venv/bin/python
+        - -c
+        - "import os; from urllib.request import urlopen; urlopen(f'http://127.0.0.1:{os.environ.get(\"PORT\", \"8000\")}/health', timeout=3).close()"
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3

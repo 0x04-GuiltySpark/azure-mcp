@@ -1,0 +1,59 @@
+# No host port is published. Attach your MCP client to the mcp network.
+# Configure .env, then run: docker compose -f docker-compose.sidecar.yml up -d
+services:
+  azure-mcp:
+    image: ghcr.io/streaming-tech/azure-mcp:latest
+    # Keep hostname aligned with the service DNS name for DNS rebinding protection.
+    hostname: azure-mcp
+    restart: unless-stopped
+    user: '1000:1000'
+    env_file: .env
+    environment:
+      PORT: ${PORT:-8000}
+      AZURE_MCP_CLIENT_EXPORT_DIR: ${AZURE_MCP_CLIENT_EXPORT_DIR:-/tmp/azure-mcp}
+      AZURE_MCP_ALLOWED_HOSTS: ${AZURE_MCP_ALLOWED_HOSTS:-}
+      AZURE_MCP_MAX_SESSIONS: ${AZURE_MCP_MAX_SESSIONS:-10}
+      AZURE_MCP_SESSION_IDLE_TIMEOUT: ${AZURE_MCP_SESSION_IDLE_TIMEOUT:-3600}
+      AZURE_MCP_QUERY_MAX_RESULTS: ${AZURE_MCP_QUERY_MAX_RESULTS:-500}
+      AZURE_MCP_RESPONSE_MAX_BYTES: ${AZURE_MCP_RESPONSE_MAX_BYTES:-1048576}
+      AZURE_MCP_REQUEST_TIMEOUT: ${AZURE_MCP_REQUEST_TIMEOUT:-30}
+      AZURE_MCP_MAX_CONCURRENCY: ${AZURE_MCP_MAX_CONCURRENCY:-4}
+      AZURE_MCP_BATCH_MAX_CALLS: ${AZURE_MCP_BATCH_MAX_CALLS:-20}
+      AZURE_MCP_EXPORT_RETENTION: ${AZURE_MCP_EXPORT_RETENTION:-86400}
+    volumes:
+      - ${AZURE_MCP_CONFIG_DIR:?Set AZURE_MCP_CONFIG_DIR in .env}:/config/.azure:ro
+      - ${AZURE_MCP_EXPORT_DIR:?Set AZURE_MCP_EXPORT_DIR in .env}:/tmp/azure-mcp
+    networks:
+      - mcp
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      test:
+        - CMD
+        - /app/.venv/bin/python
+        - -c
+        - "import os; from urllib.request import urlopen; urlopen(f'http://127.0.0.1:{os.environ.get(\"PORT\", \"8000\")}/health', timeout=3).close()"
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+
+  # Add your actual client service, retaining any other networks it needs:
+  # mcp-client:
+  #   image: your-client-image:your-pinned-version
+  #   volumes:
+  #     - ${AZURE_MCP_EXPORT_DIR}:/tmp/azure-mcp:ro
+  #   networks:
+  #     - mcp
+  #   depends_on:
+  #     azure-mcp:
+  #       condition: service_healthy
+  # Configure that client to use http://azure-mcp:8000/mcp.
+
+networks:
+  mcp:

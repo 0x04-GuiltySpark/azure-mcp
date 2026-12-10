@@ -1,0 +1,364 @@
+"""Private Streamable HTTP MCP endpoint for subscription-bound Azure reporting."""
+
+import asyncio
+import json
+import logging
+import os
+import socket
+import time
+from contextlib import asynccontextmanager
+from threading import BoundedSemaphore
+
+import httpx
+import uvicorn
+from mcp.server.fastmcp import FastMCP
+from mcp.server.transport_security import TransportSecuritySettings
+from mcp.types import CallToolResult, TextContent, ToolAnnotations
+from pydantic import ValidationError
+from starlette.responses import JSONResponse
+
+from src.configuration import Profiles, ServiceError, Settings
+from src.exports import Exports
+from src.http_boundary import SanitisedHTTP
+from src.operations import OPERATIONS, select_operation
+from src.queries import Queries, Query
+from src.security import Redactor, configure_logging
+from src.sessions import Sessions
+
+DEFAULT_PORT = 8000
+logger = logging.getLogger("azure_mcp")
+
+
+def parse_port(raw: str | None = None) -> int:
+    value = os.environ.get("PORT", str(DEFAULT_PORT)) if raw is None else raw
+    value = value.strip()
+    if not value.isdigit():
+        raise ValueError("PORT must be an integer between 1 and 65535.")
+    port = int(value)
+    if not 1 <= port <= 65535:
+        raise ValueError("PORT must be an integer between 1 and 65535.")
+    return port
+
+
+def parse_allowed_hosts(port: int, raw: str | None = None) -> tuple[list[str], list[str]]:
+    hostname = socket.gethostname()
+    extra = os.environ.get("AZURE_MCP_ALLOWED_HOSTS", "") if raw is None else raw
+    hosts = [f"{hostname}:{port}", "localhost:*", "127.0.0.1:*"]
+    origins = [f"http://{hostname}:{port}", "http://localhost:*", "http://127.0.0.1:*"]
+    for item in extra.split(","):
+        entry = item.strip()
+        if not entry:
+            continue
+        host_port = entry if ":" in entry else f"{entry}:{port}"
+        if host_port not in hosts:
+            hosts.append(host_port)
+        origin = f"http://{host_port}"
+        if origin not in origins:
+            origins.append(origin)
+    return hosts, origins
+
+
+class Service:
+    def __init__(self, settings, profiles, redactor):
+        self.settings, self.profiles, self.redactor = settings, profiles, redactor
+        self.sessions = Sessions(settings, profiles, redactor)
+        self.exports = Exports(settings)
+        self.queries = Queries(settings, self.sessions, redactor, self.exports)
+        self.capacity = BoundedSemaphore(settings.max_concurrency)
+
+    def result(self, value, error=False):
+        identities = [value, value.get("query", {}), value.get("error", {})]
+        identities.extend(value.get("profiles", []))
+        identities.extend(value.get("sessions", []))
+        warnings = [
+            identity["certificate_warning"]
+            for identity in identities
+            if "certificate_warning" in identity
+        ]
+        if warnings:
+            value = value | {"warnings": warnings}
+        safe = self.redactor.data(value)
+        return CallToolResult(
+            isError=error,
+            content=[TextContent(type="text", text=json.dumps(safe))],
+            structuredContent=safe,
+        )
+
+    async def invoke(self, action, **context):
+        context = {
+            key: value
+            for key, value in context.items()
+            if isinstance(value, str) and len(value) <= 256
+        }
+        if not self.capacity.acquire(blocking=False):
+            return self.result(
+                {
+                    "error": {
+                        "code": "SERVICE_BUSY",
+                        "message": "Concurrency limit reached; retry when active queries finish.",
+                        "execution_started": False,
+                    }
+                },
+                True,
+            )
+        started = time.monotonic()
+        try:
+            value = await asyncio.to_thread(action)
+            # Log identity/operation metadata only; never parameters or response bodies.
+            context = value.get("query", context)
+            logger.info("query=%s duration=%.3fs status=ok", context, time.monotonic() - started)
+            return self.result(value)
+        except ServiceError as error:
+            details = {"code": error.code, "message": str(error)} | error.details
+        except ValidationError:
+            details = {
+                "code": "INVALID_ARGUMENT",
+                "message": "Arguments do not match the tool schema.",
+            }
+        except httpx.TransportError:
+            details = {
+                "code": "AZURE_NETWORK_ERROR",
+                "message": "Azure connection failed; no automatic operation replay was attempted.",
+            }
+        except Exception:
+            details = {
+                "code": "INTERNAL_ERROR",
+                "message": "Request failed; private configuration and upstream error details were withheld.",
+            }
+        finally:
+            self.capacity.release()
+        if context.get("session_id"):
+            try:
+                identity = self.sessions.info(context["session_id"])
+                context |= {
+                    key: identity[key]
+                    for key in ("profile", "tenant_id", "client_id", "subscription_id")
+                }
+            except ServiceError:
+                pass
+        logger.warning(
+            "query=%s duration=%.3fs error=%s", context, time.monotonic() - started, details
+        )
+        return self.result({"error": details, "query": context}, True)
+
+
+def create_mcp(service, port: int = DEFAULT_PORT, allowed_hosts_raw: str | None = None):
+    @asynccontextmanager
+    async def lifespan(mcp):
+        async def maintenance():
+            while True:
+                try:
+                    await asyncio.to_thread(service.exports.cleanup)
+                    service.sessions.list()
+                except OSError:
+                    logger.warning("Export maintenance failed; check directory permissions.")
+                await asyncio.sleep(min(60, service.settings.export_retention))
+
+        task = asyncio.create_task(maintenance())
+        try:
+            yield {}
+        finally:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
+    allowed_hosts, allowed_origins = parse_allowed_hosts(port, allowed_hosts_raw)
+    mcp = FastMCP(
+        "azure",
+        stateless_http=True,
+        json_response=True,
+        lifespan=lifespan,
+        instructions="Select a named profile with azure_open_session and verify its tenant/client/subscription. Every Azure read requires its session_id. Reopen that same profile after expiry or restart. Report certificate warnings to the operator with their expiry dates and renewal steps. Never renew credentials automatically. Only the reviewed read catalogue is available; Azure RBAC controls access. Use output=file for larger results.",
+        transport_security=TransportSecuritySettings(
+            enable_dns_rebinding_protection=True,
+            allowed_hosts=allowed_hosts,
+            allowed_origins=allowed_origins,
+        ),
+    )
+    inspection = ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=True)
+
+    async def run(action, **context):
+        return await asyncio.shield(service.invoke(action, **context))
+
+    @mcp.tool(annotations=inspection)
+    async def azure_list_profiles() -> CallToolResult:
+        """List configured reporting profiles without exposing certificates or tokens."""
+        return await run(
+            lambda: {"profiles": [p.metadata() for p in service.profiles.read().values()]}
+        )
+
+    @mcp.tool(annotations=inspection)
+    async def azure_audit_permissions(actions: list[str]) -> CallToolResult:
+        """Compare up to 1000 explicit /read permissions with the catalogue, without querying Azure. Reports unsupported permissions; does not verify live RBAC assignments."""
+
+        def audit():
+            if len(actions) > 1000 or any(
+                len(action) > 256 or not action.lower().endswith("/read") or "*" in action
+                for action in actions
+            ):
+                raise ServiceError(
+                    "INVALID_ARGUMENT", "Supply up to 1000 explicit /read permissions."
+                )
+            exposed = {
+                operation.required_permission.lower()
+                for catalogue in OPERATIONS.values()
+                for operation in catalogue.values()
+            }
+            missing = sorted({action for action in actions if action.lower() not in exposed})
+            return {
+                "requested_count": len(actions),
+                "unsupported_permissions": missing,
+                "complete": not missing,
+            }
+
+        return await run(audit)
+
+    @mcp.tool()
+    async def azure_open_session(profile: str) -> CallToolResult:
+        """Authenticate the chosen certificate identity and verify tenant/subscription access."""
+        return await run(lambda: service.sessions.open(profile))
+
+    @mcp.tool(annotations=inspection)
+    async def azure_list_sessions() -> CallToolResult:
+        """List active sessions and their selected identities."""
+        return await run(lambda: {"sessions": service.sessions.list()})
+
+    @mcp.tool(annotations=inspection)
+    async def azure_session_info(session_id: str) -> CallToolResult:
+        """Inspect the selected session; unknown or expired sessions must be reopened."""
+        return await run(lambda: service.sessions.info(session_id))
+
+    @mcp.tool()
+    async def azure_close_session(session_id: str) -> CallToolResult:
+        """Close the explicit session and release its credentials and HTTP client."""
+        return await run(lambda: service.sessions.close(session_id))
+
+    @mcp.tool(annotations=inspection)
+    async def azure_list_services() -> CallToolResult:
+        """List supported service groups without contacting Azure."""
+        return await run(lambda: {"services": sorted(OPERATIONS)})
+
+    @mcp.tool(annotations=inspection)
+    async def azure_list_operations(
+        service_name: str, operation: str | None = None
+    ) -> CallToolResult:
+        """Discover reviewed operation names and their required/optional parameters."""
+
+        def discover():
+            if operation is not None:
+                return {"service": service_name, "operation": operation} | select_operation(
+                    service_name, operation
+                ).metadata()
+            if service_name not in OPERATIONS:
+                raise ServiceError("INVALID_SERVICE", "Select a service from azure_list_services.")
+            return {
+                "service": service_name,
+                "operations": {
+                    name: op.metadata() for name, op in OPERATIONS[service_name].items()
+                },
+            }
+
+        return await run(discover)
+
+    @mcp.tool(annotations=inspection)
+    async def azure_call(request: dict) -> CallToolResult:
+        """Read using session_id, service, operation, parameters and bounded inline/paginated/file output. Container logs default to tail=40, accept 1–200 lines and cap content at 32 KiB. Refresh the read to follow progress; no streaming attach or shell execution."""
+        return await run(
+            lambda: service.queries.call(Query.model_validate(request)),
+            session_id=request.get("session_id"),
+            service=request.get("service"),
+            operation=request.get("operation"),
+        )
+
+    @mcp.tool(annotations=inspection)
+    async def azure_batch_call(requests: list[dict]) -> CallToolResult:
+        """Run bounded independent reads; every item must carry its own session_id."""
+        if not 1 <= len(requests) <= service.settings.batch_max_calls:
+            return service.result(
+                {
+                    "error": {
+                        "code": "INVALID_BATCH",
+                        "message": "Batch size is outside the configured limit.",
+                    }
+                },
+                True,
+            )
+        semaphore = asyncio.Semaphore(service.settings.max_concurrency)
+        response_bytes = 0
+
+        async def item(index, request):
+            nonlocal response_bytes
+            async with semaphore:
+                result = await run(
+                    lambda: service.queries.call(Query.model_validate(request)),
+                    session_id=request.get("session_id"),
+                    service=request.get("service"),
+                    operation=request.get("operation"),
+                )
+                size = len(service.redactor.encode(result.structuredContent))
+                if response_bytes + size > 16 * 1024**2:
+                    result = service.result(
+                        {
+                            "error": {
+                                "code": "BATCH_RESPONSE_LIMIT",
+                                "message": "Batch output exceeds 16 MiB; use smaller batches or file output. This read already executed.",
+                            }
+                        },
+                        True,
+                    )
+                    size = len(service.redactor.encode(result.structuredContent))
+                response_bytes += size
+                return {
+                    "index": index,
+                    "is_error": result.isError,
+                    "result": result.structuredContent,
+                }
+
+        return service.result(
+            {"results": await asyncio.gather(*(item(i, r) for i, r in enumerate(requests)))}
+        )
+
+    @mcp.custom_route("/health", methods=["GET"])
+    async def health(request):
+        return JSONResponse({"status": "ok"})
+
+    return mcp
+
+
+def create_app(service: Service, port: int = DEFAULT_PORT, allowed_hosts_raw: str | None = None):
+    mcp = create_mcp(service, port=port, allowed_hosts_raw=allowed_hosts_raw)
+    return SanitisedHTTP(
+        mcp.streamable_http_app(),
+        service.redactor,
+        max_bytes=None,
+        add_structured_tool_error=True,
+    )
+
+
+def main():
+    redactor = Redactor()
+    configure_logging(redactor)
+    try:
+        port = parse_port()
+        settings = Settings.from_env()
+        profiles = Profiles(redactor)
+        profiles.read()
+        service = Service(settings, profiles, redactor)
+        uvicorn.run(
+            create_app(service, port=port),
+            host="0.0.0.0",
+            port=port,
+            log_config=None,
+            access_log=False,
+        )
+    except Exception:
+        logger.error(
+            "Azure MCP startup failed; check profiles, certificates, settings and export-directory ownership. No private configuration printed."
+        )
+        raise SystemExit(1) from None
+
+
+if __name__ == "__main__":
+    main()
