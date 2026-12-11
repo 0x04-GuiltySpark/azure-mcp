@@ -172,7 +172,7 @@ def create_mcp(service, port: int = DEFAULT_PORT, allowed_hosts_raw: str | None 
         stateless_http=True,
         json_response=True,
         lifespan=lifespan,
-        instructions="Select a named profile with azure_open_session and verify its tenant/client/subscription. Every Azure read requires its session_id. Reopen that same profile after expiry or restart. Report certificate warnings to the operator with their expiry dates and renewal steps. Never renew credentials automatically. Only the reviewed read catalogue is available; Azure RBAC controls access. Use output=file for larger results.",
+        instructions="Select a named profile with azure_open_session and verify its tenant/client/subscription. Every Azure read requires its session_id. Reopen that same profile after expiry or restart. Certificate expiry warnings include expiry metadata and renewal guidance. Expired certificates prevent authentication. Certificate renewal is managed externally to the MCP service. Only the reviewed read catalogue is available; Azure RBAC controls access. Use inline or paginated output for clients without shared filesystem access; file output is available for deployments with a shared export directory.",
         transport_security=TransportSecuritySettings(
             enable_dns_rebinding_protection=True,
             allowed_hosts=allowed_hosts,

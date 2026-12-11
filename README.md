@@ -1,8 +1,8 @@
 # Streaming Tech Azure MCP
 
-Connect an MCP client to one or more Azure subscriptions over stateless Streamable HTTP. Private RSA certificate PEM files stay inside the container in a read-only configuration directory; agents open explicit subscription-bound sessions verified against Azure Resource Manager (ARM), run read-only queries from a reviewed GET-only operation catalogue, and stream large result sets to private JSONL files for local inspection.
+Connect an MCP client to one or more Azure subscriptions over stateless Streamable HTTP. Private RSA certificate PEM files stay inside the container in a read-only configuration directory; clients open explicit subscription-bound sessions verified against Azure Resource Manager (ARM), run read-only queries from a reviewed GET-only operation catalogue, and optionally stream large result sets to private JSONL files in a shared export directory.
 
-The service runs in Docker as a non-root user with a read-only root filesystem, enforces credential and URL redaction across tool results, exports and logs, and requires no Azure CLI, `DefaultAzureCredential` or ambient credentials inside the agent container.
+The service runs in Docker as a non-root user with a read-only root filesystem, enforces credential and URL redaction across tool results, exports and logs, and requires no Azure CLI, `DefaultAzureCredential` or ambient credentials inside the client container.
 
 ## Requirements
 
@@ -15,19 +15,19 @@ The service runs in Docker as a non-root user with a read-only root filesystem, 
 
 Microsoft publishes the official [Azure MCP Server](https://learn.microsoft.com/en-us/azure/developer/ai/azure-mcp-server) in [microsoft/mcp](https://github.com/microsoft/mcp/tree/main/servers/Azure.Mcp.Server). That project is well suited to interactive developer workstations using local Azure CLI (`az login`) or IDE credentials and broad read/write workflows across Azure services.
 
-Streaming Tech Azure MCP exists for a different operational model: running containerised coding agents across multiple Azure subscriptions with strict read-only ARM guarantees, zero ambient credentials inside the agent container, and explicit subscription verification before every read.
+Streaming Tech Azure MCP exists for a different operational model: a containerised MCP service providing isolated RSA certificate credentials, strict read-only ARM guarantees and explicit subscription verification to compatible MCP clients across multiple Azure subscriptions without exposing ambient credentials in the client environment.
 
 | Dimension | Streaming Tech Azure MCP | Official Azure MCP Server (`microsoft/mcp`) |
 | --- | --- | --- |
-| **Credential isolation** | **Pro:** RSA PEM files are mounted read-only only inside the sidecar; `DefaultAzureCredential`, `az login`, Managed Identity and env-var credentials are disabled, and bearer tokens, receiver webhook URLs, signed URLs and container secrets are redacted from responses, exports and logs. | **Con (local stdio):** Typically runs in the client/developer environment using `DefaultAzureCredential` (`az login`, IDE/CLI credential caches or ambient environment variables). |
+| **Credential isolation** | **Pro:** RSA PEM files are mounted read-only only inside the sidecar; `DefaultAzureCredential`, `az login`, Managed Identity and env-var credentials are disabled, and bearer tokens, receiver webhook URLs, signed URLs and container secrets are redacted from responses, exports and logs. | **Con (local stdio):** Typically runs in the client environment using `DefaultAzureCredential` (`az login`, IDE/CLI credential caches or ambient environment variables). |
 | **Read-only enforcement & safety** | **Pro:** Enforces a reviewed, GET-only ARM catalogue with strict path/query/nextLink validation. Resource mutations, secret/data-plane reads (Key Vault secrets, storage keys, registry passwords), CLI execution, redirects and arbitrary URLs are rejected before contacting Azure. | **Mixed:** Offers broad read and write tooling across Azure services and data planes; safety relies on configuring namespaces, modes and Azure RBAC carefully for each client. |
 | **Multi-subscription safety** | **Pro:** Every query requires an explicit `session_id` returned by `azure_open_session(profile)` and verified against ARM's subscription and tenant IDs. Multiple subscriptions stay open concurrently without colliding, and continuation tokens are bound to identity, subscription, operation and parameters. | **Con:** Local workflows often rely on an active default Azure CLI subscription unless callers remember to specify subscription arguments on every request. |
-| **Large datasets & container logs** | **Pro:** Bounded `inline`, `paginated` and `file` modes stream multi-gigabyte results page-at-a-time to private `0600` JSONL files (up to 4 GiB), while container logs are locally capped at 1–200 lines and 32 KiB after pre-truncation secret redaction. | **Con:** Responses return inline through MCP tool output, which can truncate or saturate model context windows on large inventories. |
-| **Deployment & client support** | **Pro:** Single hardened, multi-architecture (AMD64/ARM64) Streamable HTTP Docker container compatible with any HTTP-capable MCP client (Codex, Claude Code, Antigravity, etc.) with stateless reconnects across restarts and 30-day certificate expiry warnings. | **Mixed:** Distributed primarily as local stdio packages (`@azure/mcp`, NuGet, PyPI) designed around developer workstations and IDE extensions. |
+| **Large datasets & container logs** | **Pro:** Bounded `inline`, `paginated` and optional `file` modes control response size (deployments with a shared export directory can stream results to private `0600` JSONL files up to 4 GiB), while container logs are locally capped at 1–200 lines and 32 KiB after pre-truncation secret redaction. | **Con:** Responses return inline through MCP tool output, which can truncate or saturate context windows on large inventories. |
+| **Deployment & client support** | **Pro:** Single hardened, multi-architecture (AMD64/ARM64) Streamable HTTP Docker container compatible with any Streamable HTTP MCP client, with stateless reconnects across restarts and 30-day certificate expiry warnings. | **Mixed:** Distributed primarily as local stdio packages (`@azure/mcp`, NuGet, PyPI) designed around developer workstations and IDE extensions. |
 | **Authentication methods** | **Con:** Intentionally supports only Microsoft Entra service-principal RSA PEM certificates against Azure Public Cloud (`login.microsoftonline.com` / `management.azure.com`). No interactive `az login`, Managed Identity or sovereign clouds. | **Pro:** Supports `DefaultAzureCredential` (`az login`, Managed Identity, Visual Studio/VS Code credentials, workload identity) and broader Azure cloud integration. |
 | **Tool surface & writes** | **Con:** Intentionally limited to the reviewed read-only ARM infrastructure reporting catalogue; no resource creation/updates, no data-plane operations and no Bicep/deployment assistants. | **Pro:** Covers a wide set of Azure services, data-plane queries, resource management and interactive Azure development workflows. |
 
-Choose the official Azure MCP Server when you want interactive workstation workflows, `az login` convenience, data-plane tooling or resource writes. Choose Streaming Tech Azure MCP when you run containerised or multi-subscription agents that need strict credential isolation, enforced read-only ARM reporting, explicit subscription attribution and bounded JSONL exports.
+Choose the official Azure MCP Server when you want interactive workstation workflows, `az login` convenience, data-plane tooling or resource writes. Choose Streaming Tech Azure MCP when you run containerised or multi-subscription MCP clients that need strict credential isolation, enforced read-only ARM reporting, explicit subscription attribution and bounded output modes.
 
 ## Configure Azure authentication
 
@@ -108,7 +108,7 @@ Keep `.env` and `AZURE_MCP_CONFIG_DIR` private and outside source control (`chmo
 
 ### Run on a Docker host
 
-Use [docker-compose.yml](docker-compose.yml) when your MCP client runs on the host. It publishes the port on loopback so your host agent can connect to **`http://127.0.0.1:8000/mcp`**.
+Use [docker-compose.yml](docker-compose.yml) when your MCP client runs on the host. It publishes the port on loopback so your host client can connect to **`http://127.0.0.1:8000/mcp`**.
 
 ```bash
 docker compose up -d
@@ -116,7 +116,7 @@ docker compose up -d
 
 ### Run as a sidecar
 
-Use [docker-compose.sidecar.yml](docker-compose.sidecar.yml) when your agent runs in a Docker stack. Attach the agent to the template's private `mcp` network, mount the shared export directory into the agent container, and connect to **`http://azure-mcp:8000/mcp`**. The template sets `hostname: azure-mcp` so DNS rebinding protection accepts the service DNS name.
+Use [docker-compose.sidecar.yml](docker-compose.sidecar.yml) when your MCP client runs in a Docker stack. Attach the client to the template's private `mcp` network and connect to **`http://azure-mcp:8000/mcp`**. Mounting the export directory into the client container is optional and only required if the client uses `output="file"`; clients without shared filesystem access can use `inline` or `paginated` output. The template sets `hostname: azure-mcp` so DNS rebinding protection accepts the service DNS name.
 
 ```bash
 docker compose -f docker-compose.sidecar.yml up -d
@@ -173,7 +173,7 @@ For a sidecar deployment, check `/health` from the shared client network; the ex
 
 ## Tools and troubleshooting
 
-Connected agents receive server instructions and ten tools covering profile discovery, offline RBAC permission auditing, session lifecycle, offline catalogue discovery, single reads and bounded batch reads. See the [tools guide](docs/tools.md) for input contracts, output modes, log bounds and error codes.
+Connected MCP clients receive server instructions and ten tools covering profile discovery, offline RBAC permission auditing, session lifecycle, offline catalogue discovery, single reads and bounded batch reads. See the [tools guide](docs/tools.md) for input contracts, output modes, log bounds and error codes.
 
 | Symptom | Check |
 | --- | --- |
