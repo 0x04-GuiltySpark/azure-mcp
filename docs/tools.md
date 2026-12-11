@@ -68,6 +68,8 @@ All Azure subscription reads require an explicit `session_id` returned by `azure
 | `INVALID_CONTINUATION` | Continuation token or ARM `nextLink` failed identity/URL/parameter validation or looped |
 | `RESPONSE_LIMIT` | Single ARM response exceeded `16 MiB` or `max_bytes`; reduce `max_results`, narrow filters or use `output="file"` |
 | `INVALID_RESPONSE` | ARM returned non-JSON, a non-object payload, malformed log content or unsupported pagination |
+| `EXPORT_QUOTA` | Export directory reached `AZURE_MCP_EXPORT_MAX_FILES` or `AZURE_MCP_EXPORT_TOTAL_MAX_BYTES` (`execution_started: false`) |
+| `EXPORT_LIMIT` | Single export write exceeded its reserved `AZURE_MCP_EXPORT_MAX_BYTES` limit |
 | `EXPORT_ERROR` | Export directory write failed or path changed during writing |
 | `INVALID_BATCH` | `azure_batch_call` received zero or more than `AZURE_MCP_BATCH_MAX_CALLS` items |
 | `BATCH_RESPONSE_LIMIT` | Combined batch output exceeded `16 MiB` (item already executed) |

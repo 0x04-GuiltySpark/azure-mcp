@@ -62,8 +62,12 @@ class Queries:
         operation = select_operation(query.service, query.operation)
         max_results = query.max_results or self.settings.query_max_results
         max_bytes = query.max_bytes or (
-            256 * 1024**2 if query.output == "file" else self.settings.response_max_bytes
+            self.settings.export_max_bytes
+            if query.output == "file"
+            else self.settings.response_max_bytes
         )
+        if query.output == "file" and max_bytes > self.settings.export_max_bytes:
+            raise ServiceError("INVALID_LIMIT", "File output exceeds the configured export limit.")
         if query.output != "file" and max_bytes > 16 * 1024**2:
             raise ServiceError(
                 "INVALID_LIMIT", "Inline responses are limited to 16 MiB; use output=file."
@@ -97,7 +101,7 @@ class Queries:
             if query.continuation_token:
                 url, offset = decode_token(query.continuation_token, fingerprint, original)
             if query.output == "file":
-                with self.exports.write() as (stream, name):
+                with self.exports.write(max_bytes) as (stream, name):
                     result = self._consume(
                         session,
                         query,

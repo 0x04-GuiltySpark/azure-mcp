@@ -3,7 +3,7 @@ name = "streaming-tech-azure-mcp"
 version = "0.1.0"
 description = "Connect AI agents to Azure over Streamable HTTP with certificate-authenticated read-only subscription sessions, bounded pagination and credential redaction"
 requires-python = ">=3.12"
-dependencies = ["azure-identity>=1.25,<2", "cryptography>=50.0.2,<51", "httpx==0.28.1", "mcp==1.26.0"]
+dependencies = ["azure-identity>=1.25,<2", "cryptography>=50.0.2,<51", "httpx==0.28.1", "mcp==1.30.0"]
 
 [dependency-groups]
 dev = ["pytest>=8.4,<9", "pytest-asyncio>=1,<2", "ruff>=0.13,<1"]

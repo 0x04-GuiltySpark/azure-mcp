@@ -143,12 +143,14 @@ class Service:
 
 
 def create_mcp(service, port: int = DEFAULT_PORT, allowed_hosts_raw: str | None = None):
+    service.exports.prune_expired()
+
     @asynccontextmanager
     async def lifespan(mcp):
         async def maintenance():
             while True:
                 try:
-                    await asyncio.to_thread(service.exports.cleanup)
+                    await asyncio.to_thread(service.exports.prune_expired)
                     service.sessions.list()
                 except OSError:
                     logger.warning("Export maintenance failed; check directory permissions.")

@@ -134,7 +134,8 @@ Configuration is read at startup (except `profiles.toml` and certificates under 
 | --- | --- | --- |
 | `PORT` | `8000` | HTTP listening port (`1`–`65535`); Compose templates use it for host mapping and health |
 | `AZURE_MCP_ALLOWED_HOSTS` | Unset | Optional comma-separated extra `host` or `host:port` values allowed by DNS rebinding protection |
-| `AZURE_MCP_CLIENT_EXPORT_DIR` | `/tmp/azure-mcp` | Absolute path prefix reported to clients in `file.path` metadata for JSONL exports |
+| `AZURE_MCP_CONTAINER_EXPORT_DIR` | `/tmp/azure-mcp` | Container-internal directory where private JSONL exports are written |
+| `AZURE_MCP_CLIENT_EXPORT_DIR` | `AZURE_MCP_CONTAINER_EXPORT_DIR` | Absolute path prefix reported to clients in `file.path` metadata for JSONL exports |
 | `AZURE_MCP_MAX_SESSIONS` | `10` | Maximum simultaneous active subscription sessions (`1`–`100`) |
 | `AZURE_MCP_SESSION_IDLE_TIMEOUT` | `3600` | Idle session expiry in seconds (`1`–`604800`) |
 | `AZURE_MCP_QUERY_MAX_RESULTS` | `500` | Default primary result limit per query (`1`–`10000000`) |
@@ -143,6 +144,9 @@ Configuration is read at startup (except `profiles.toml` and certificates under 
 | `AZURE_MCP_MAX_CONCURRENCY` | `4` | Maximum concurrent ARM queries (`1`–`32`) |
 | `AZURE_MCP_BATCH_MAX_CALLS` | `20` | Maximum requests per `azure_batch_call` (`1`–`100`) |
 | `AZURE_MCP_EXPORT_RETENTION` | `86400` | Export file retention in seconds before automatic cleanup (`1`–`2592000`) |
+| `AZURE_MCP_EXPORT_MAX_BYTES` | `268435456` | Maximum byte size per single JSONL export (`1`–`4294967296`) |
+| `AZURE_MCP_EXPORT_TOTAL_MAX_BYTES` | `4294967296` | Maximum combined reserved bytes across all active and stored exports (`1`–`17179869184`) |
+| `AZURE_MCP_EXPORT_MAX_FILES` | `64` | Maximum simultaneous export inodes retained in the export directory (`1`–`1000`) |
 
 ## Connect and verify
 
