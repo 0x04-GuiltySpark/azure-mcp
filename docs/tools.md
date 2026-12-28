@@ -25,16 +25,16 @@ All Azure subscription reads require an explicit `session_id` returned by `azure
 | `service` | Required | Reviewed service group name from `azure_list_services` (for example `compute`, `network`, `monitor`, `postgres`, `container_instances`) |
 | `operation` | Required | Reviewed operation name from `azure_list_operations` |
 | `parameters` | `{}` | Strict path and query parameters declared for the operation; unknown keys, path traversal, subscription overrides and extra query parameters are rejected |
-| `output` | `inline` | `inline` (bounded pages), `paginated` (single ARM page), or `file` (JSONL export) |
+| `output` | `inline` | `inline` (bounded pages), `paginated` (single ARM page), or `file` (JSONL export, when `AZURE_MCP_ENABLE_FILE_EXPORT=true`) |
 | `max_results` | `AZURE_MCP_QUERY_MAX_RESULTS` | Primary result count cap (`1`–`10000000`) |
-| `max_bytes` | `AZURE_MCP_RESPONSE_MAX_BYTES` (`256 MiB` for `file`) | Encoded data cap (`1024` bytes up to `16 MiB` inline or `4 GiB` for `file`) |
+| `max_bytes` | `AZURE_MCP_RESPONSE_MAX_BYTES` (`256 MiB` for `file`) | Encoded data cap (`1024` bytes up to `16 MiB` inline, or `4 GiB` for `file` when enabled) |
 | `continuation_token` | `null` | Resume token cryptographically bound to profile, tenant, client, subscription, certificate expiry, operation and URL |
 
 ## Output modes, pagination and container logs
 
 - **`inline`:** Collects ARM pages up to `max_results`, `max_bytes` (max `16 MiB`), `AZURE_MCP_REQUEST_TIMEOUT` or 10000 pages. Returns `pages`, `pages_returned`, `results_returned`, `complete`, and a `continuation_token` if more data remains.
 - **`paginated`:** Returns at most one ARM page and a `continuation_token` if further items or pages remain.
-- **`file` (optional; requires a shared export directory):** Streams sanitised pages line-by-line into a private `0600` JSONL file inside the configured container export directory (without symlinks or overwrites) and returns `file` metadata (`path`, `bytes`, `format`) prefixed with `AZURE_MCP_CLIENT_EXPORT_DIR`. Clients without shared filesystem access should use `inline` or `paginated`. Each JSONL line is `{"data": <arm-page>}` for optional local inspection with tools such as `jq`.
+- **`file` (optional; requires `AZURE_MCP_ENABLE_FILE_EXPORT=true` and a shared export directory):** Streams sanitised pages line-by-line into a private `0600` JSONL file inside the configured container export directory (without symlinks or overwrites) and returns `file` metadata (`path`, `bytes`, `format`) prefixed with `AZURE_MCP_CLIENT_EXPORT_DIR`. Clients without shared filesystem access should use `inline` or `paginated`, or deploy with `AZURE_MCP_ENABLE_FILE_EXPORT=false` so `file` is omitted from tool descriptions and server instructions. Each JSONL line is `{"data": <arm-page>}` for optional local inspection with tools such as `jq`.
 - **Pagination safety:** Every `nextLink` returned by ARM is validated to stay on `https://management.azure.com` with the exact original subscription path, `api-version` and query parameters (permitting only standard ARM skip/continuation tokens). Redirects are disabled (`follow_redirects=False`), upstream pages are capped at `16 MiB`, and pagination loops are rejected.
 - **Container logs (`container_instances` / `get_container_logs`):** Defaults to `tail=40`, accepts integers `1`–`200` (with optional boolean `timestamps`, default `true`), redacts bearer tokens, passwords and signed URLs *before* truncation, and enforces both the requested line tail and a `32 KiB` byte ceiling locally even if upstream ignores `tail`. Refresh the read to follow progress; no streaming attach or shell execution exists.
 

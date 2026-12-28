@@ -31,6 +31,18 @@ class ServiceError(Exception):
         self.details = details
 
 
+def parse_bool(raw: str | None = None, *, env_var: str, default: bool = True) -> bool:
+    value = os.environ.get(env_var, "") if raw is None else raw
+    value = value.strip().lower()
+    if not value:
+        return default
+    if value == "true":
+        return True
+    if value == "false":
+        return False
+    raise ValueError(f"{env_var} must be 'true' or 'false'.")
+
+
 def parse_export_dir(
     raw: str | None = None,
     *,
@@ -56,6 +68,7 @@ class Settings:
     request_timeout: int = 30
     max_concurrency: int = 4
     batch_max_calls: int = 20
+    enable_file_export: bool = True
     export_dir: Path = EXPORT_DIR
     client_export_dir: Path = EXPORT_DIR
     export_retention: int = 86400
@@ -85,6 +98,9 @@ class Settings:
             if not 1 <= value <= ceiling:
                 raise ValueError(f"AZURE_MCP_{name.upper()} must be between 1 and {ceiling}.")
             values[name] = value
+        values["enable_file_export"] = parse_bool(
+            env_var="AZURE_MCP_ENABLE_FILE_EXPORT", default=True
+        )
         export_dir = parse_export_dir(env_var="AZURE_MCP_CONTAINER_EXPORT_DIR", default=EXPORT_DIR)
         values["export_dir"] = export_dir
         values["client_export_dir"] = parse_export_dir(

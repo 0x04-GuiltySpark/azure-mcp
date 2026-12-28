@@ -11,17 +11,28 @@ from pydantic import BaseModel, ConfigDict, Field
 from src.configuration import ServiceError
 from src.operations import build_url, select_operation, validate_next_link
 
+INLINE_CEILING = 16 * 1024**2
+FILE_CEILING = 4 * 1024**3
 
-class Query(BaseModel):
+
+class _BaseQuery(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     session_id: str
     service: str
     operation: str
     parameters: dict = Field(default_factory=dict)
-    output: Literal["inline", "paginated", "file"] = "inline"
     max_results: int | None = Field(default=None, ge=1, le=10000000)
-    max_bytes: int | None = Field(default=None, ge=1024, le=4 * 1024**3)
     continuation_token: str | None = Field(default=None, max_length=32768)
+
+
+class Query(_BaseQuery):
+    output: Literal["inline", "paginated", "file"] = "inline"
+    max_bytes: int | None = Field(default=None, ge=1024, le=FILE_CEILING)
+
+
+class InlineQuery(_BaseQuery):
+    output: Literal["inline", "paginated"] = "inline"
+    max_bytes: int | None = Field(default=None, ge=1024, le=INLINE_CEILING)
 
 
 def encode_token(fingerprint, url, offset):
@@ -58,7 +69,14 @@ class Queries:
             exports,
         )
 
-    def call(self, query: Query):
+    def call(self, query: Query | InlineQuery):
+        if query.output == "file" and (
+            not self.settings.enable_file_export or self.exports is None
+        ):
+            raise ServiceError(
+                "INVALID_ARGUMENT",
+                "File output is disabled; use inline or paginated output.",
+            )
         operation = select_operation(query.service, query.operation)
         max_results = query.max_results or self.settings.query_max_results
         max_bytes = query.max_bytes or (
@@ -68,10 +86,13 @@ class Queries:
         )
         if query.output == "file" and max_bytes > self.settings.export_max_bytes:
             raise ServiceError("INVALID_LIMIT", "File output exceeds the configured export limit.")
-        if query.output != "file" and max_bytes > 16 * 1024**2:
-            raise ServiceError(
-                "INVALID_LIMIT", "Inline responses are limited to 16 MiB; use output=file."
+        if query.output != "file" and max_bytes > INLINE_CEILING:
+            message = (
+                "Inline responses are limited to 16 MiB; use output=file."
+                if self.settings.enable_file_export
+                else "Inline responses are limited to 16 MiB."
             )
+            raise ServiceError("INVALID_LIMIT", message)
         with self.sessions.use(query.session_id) as session:
             original = build_url(operation, session.profile.subscription_id, query.parameters)
             metadata = session.profile.metadata() | {
@@ -200,10 +221,12 @@ class Queries:
             encoded = self.redactor.encode({"data": page}) + b"\n"
             if written + len(encoded) > data_limit:
                 if not result["pages_returned"]:
-                    raise ServiceError(
-                        "RESPONSE_LIMIT",
-                        "One page exceeds max_bytes. Reduce max_results, narrow the query or use file output.",
+                    message = (
+                        "One page exceeds max_bytes. Reduce max_results, narrow the query or use file output."
+                        if self.settings.enable_file_export
+                        else "One page exceeds max_bytes. Reduce max_results or narrow the query."
                     )
+                    raise ServiceError("RESPONSE_LIMIT", message)
                 result["stop_reason"] = "RESPONSE_LIMIT"
                 break
             if stream is None:

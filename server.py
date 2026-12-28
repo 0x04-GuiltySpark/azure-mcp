@@ -21,7 +21,7 @@ from src.configuration import Profiles, ServiceError, Settings
 from src.exports import Exports
 from src.http_boundary import SanitisedHTTP
 from src.operations import OPERATIONS, select_operation
-from src.queries import Queries, Query
+from src.queries import InlineQuery, Queries, Query
 from src.security import Redactor, configure_logging
 from src.sessions import Sessions
 
@@ -62,7 +62,7 @@ class Service:
     def __init__(self, settings, profiles, redactor):
         self.settings, self.profiles, self.redactor = settings, profiles, redactor
         self.sessions = Sessions(settings, profiles, redactor)
-        self.exports = Exports(settings)
+        self.exports = Exports(settings) if settings.enable_file_export else None
         self.queries = Queries(settings, self.sessions, redactor, self.exports)
         self.capacity = BoundedSemaphore(settings.max_concurrency)
 
@@ -143,18 +143,24 @@ class Service:
 
 
 def create_mcp(service, port: int = DEFAULT_PORT, allowed_hosts_raw: str | None = None):
-    service.exports.prune_expired()
+    file_export_enabled = service.settings.enable_file_export and service.exports is not None
+    if service.exports is not None:
+        service.exports.prune_expired()
 
     @asynccontextmanager
     async def lifespan(mcp):
         async def maintenance():
+            interval = (
+                min(60, service.settings.export_retention) if service.exports is not None else 60
+            )
             while True:
                 try:
-                    await asyncio.to_thread(service.exports.prune_expired)
+                    if service.exports is not None:
+                        await asyncio.to_thread(service.exports.prune_expired)
                     service.sessions.list()
                 except OSError:
                     logger.warning("Export maintenance failed; check directory permissions.")
-                await asyncio.sleep(min(60, service.settings.export_retention))
+                await asyncio.sleep(interval)
 
         task = asyncio.create_task(maintenance())
         try:
@@ -167,12 +173,24 @@ def create_mcp(service, port: int = DEFAULT_PORT, allowed_hosts_raw: str | None 
                 pass
 
     allowed_hosts, allowed_origins = parse_allowed_hosts(port, allowed_hosts_raw)
+    output_guidance = (
+        "Use inline or paginated output for clients without shared filesystem access; file output is available for deployments with a shared export directory."
+        if file_export_enabled
+        else "Use inline or paginated output."
+    )
     mcp = FastMCP(
         "azure",
         stateless_http=True,
         json_response=True,
         lifespan=lifespan,
-        instructions="Select a named profile with azure_open_session and verify its tenant/client/subscription. Every Azure read requires its session_id. Reopen that same profile after expiry or restart. Certificate expiry warnings include expiry metadata and renewal guidance. Expired certificates prevent authentication. Certificate renewal is managed externally to the MCP service. Only the reviewed read catalogue is available; Azure RBAC controls access. Use inline or paginated output for clients without shared filesystem access; file output is available for deployments with a shared export directory.",
+        instructions=(
+            "Select a named profile with azure_open_session and verify its "
+            "tenant/client/subscription. Every Azure read requires its session_id. Reopen that "
+            "same profile after expiry or restart. Certificate expiry warnings include expiry "
+            "metadata and renewal guidance. Expired certificates prevent authentication. "
+            "Certificate renewal is managed externally to the MCP service. Only the reviewed "
+            f"read catalogue is available; Azure RBAC controls access. {output_guidance}"
+        ),
         transport_security=TransportSecuritySettings(
             enable_dns_rebinding_protection=True,
             allowed_hosts=allowed_hosts,
@@ -264,15 +282,29 @@ def create_mcp(service, port: int = DEFAULT_PORT, allowed_hosts_raw: str | None 
 
         return await run(discover)
 
-    @mcp.tool(annotations=inspection)
-    async def azure_call(request: dict) -> CallToolResult:
-        """Read using session_id, service, operation, parameters and bounded inline/paginated/file output. Container logs default to tail=40, accept 1–200 lines and cap content at 32 KiB. Refresh the read to follow progress; no streaming attach or shell execution."""
+    query_model = Query if file_export_enabled else InlineQuery
+
+    async def execute_call(request: dict) -> CallToolResult:
         return await run(
-            lambda: service.queries.call(Query.model_validate(request)),
+            lambda: service.queries.call(query_model.model_validate(request)),
             session_id=request.get("session_id"),
             service=request.get("service"),
             operation=request.get("operation"),
         )
+
+    if file_export_enabled:
+
+        @mcp.tool(annotations=inspection)
+        async def azure_call(request: dict) -> CallToolResult:
+            """Read using session_id, service, operation, parameters and bounded inline/paginated/file output. Container logs default to tail=40, accept 1–200 lines and cap content at 32 KiB. Refresh the read to follow progress; no streaming attach or shell execution."""
+            return await execute_call(request)
+
+    else:
+
+        @mcp.tool(annotations=inspection)
+        async def azure_call(request: dict) -> CallToolResult:
+            """Read using session_id, service, operation, parameters and bounded inline/paginated output. Container logs default to tail=40, accept 1–200 lines and cap content at 32 KiB. Refresh the read to follow progress; no streaming attach or shell execution."""
+            return await execute_call(request)
 
     @mcp.tool(annotations=inspection)
     async def azure_batch_call(requests: list[dict]) -> CallToolResult:
@@ -294,18 +326,23 @@ def create_mcp(service, port: int = DEFAULT_PORT, allowed_hosts_raw: str | None 
             nonlocal response_bytes
             async with semaphore:
                 result = await run(
-                    lambda: service.queries.call(Query.model_validate(request)),
+                    lambda: service.queries.call(query_model.model_validate(request)),
                     session_id=request.get("session_id"),
                     service=request.get("service"),
                     operation=request.get("operation"),
                 )
                 size = len(service.redactor.encode(result.structuredContent))
                 if response_bytes + size > 16 * 1024**2:
+                    batch_limit_message = (
+                        "Batch output exceeds 16 MiB; use smaller batches or file output. This read already executed."
+                        if file_export_enabled
+                        else "Batch output exceeds 16 MiB; use smaller batches. This read already executed."
+                    )
                     result = service.result(
                         {
                             "error": {
                                 "code": "BATCH_RESPONSE_LIMIT",
-                                "message": "Batch output exceeds 16 MiB; use smaller batches or file output. This read already executed.",
+                                "message": batch_limit_message,
                             }
                         },
                         True,
@@ -357,7 +394,7 @@ def main():
         )
     except Exception:
         logger.error(
-            "Azure MCP startup failed; check profiles, certificates, settings and export-directory ownership. No private configuration printed."
+            "Azure MCP startup failed; check profiles, certificates, settings and export-directory ownership when file export is enabled. No private configuration printed."
         )
         raise SystemExit(1) from None
 

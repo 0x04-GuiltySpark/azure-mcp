@@ -93,7 +93,7 @@ Profile discovery, session metadata and read responses report each local PEM's e
 
 Use the image `ghcr.io/streaming-tech/azure-mcp:latest`, published from [Streaming-Tech/azure-mcp](https://github.com/Streaming-Tech/azure-mcp).
 
-Create a writable export directory owned by UID/GID `1000` (`mkdir -m 700 -p /path/to/exports`) and a `.env` file next to your Compose file:
+Create a writable export directory owned by UID/GID `1000` (`mkdir -m 700 -p /path/to/exports`) unless you disable file exports with `AZURE_MCP_ENABLE_FILE_EXPORT=false`, and create a `.env` file next to your Compose file:
 
 ```dotenv
 AZURE_MCP_CONFIG_DIR=/path/to/private/.azure
@@ -116,7 +116,7 @@ docker compose up -d
 
 ### Run as a sidecar
 
-Use [docker-compose.sidecar.yml](docker-compose.sidecar.yml) when your MCP client runs in a Docker stack. Attach the client to the template's private `mcp` network and connect to **`http://azure-mcp:8000/mcp`**. Mounting the export directory into the client container is optional and only required if the client uses `output="file"`; clients without shared filesystem access can use `inline` or `paginated` output. The template sets `hostname: azure-mcp` so DNS rebinding protection accepts the service DNS name.
+Use [docker-compose.sidecar.yml](docker-compose.sidecar.yml) when your MCP client runs in a Docker stack. Attach the client to the template's private `mcp` network and connect to **`http://azure-mcp:8000/mcp`**. Mounting the export directory into the client container is optional and only required if the client uses `output="file"`; clients without shared filesystem access can use `inline` or `paginated` output. For remote or gateway deployments where no client shares an export directory, set `AZURE_MCP_ENABLE_FILE_EXPORT=false` and omit the `/tmp/azure-mcp` volume mount so file output is neither advertised nor accepted. The template sets `hostname: azure-mcp` so DNS rebinding protection accepts the service DNS name.
 
 ```bash
 docker compose -f docker-compose.sidecar.yml up -d
@@ -134,6 +134,7 @@ Configuration is read at startup (except `profiles.toml` and certificates under 
 | --- | --- | --- |
 | `PORT` | `8000` | HTTP listening port (`1`–`65535`); Compose templates use it for host mapping and health |
 | `AZURE_MCP_ALLOWED_HOSTS` | Unset | Optional comma-separated extra `host` or `host:port` values allowed by DNS rebinding protection |
+| `AZURE_MCP_ENABLE_FILE_EXPORT` | `true` | Set `false` to disable `output="file"` completely (omits file export from tool descriptions, instructions and error guidance, and removes the export directory mount requirement) |
 | `AZURE_MCP_CONTAINER_EXPORT_DIR` | `/tmp/azure-mcp` | Container-internal directory where private JSONL exports are written |
 | `AZURE_MCP_CLIENT_EXPORT_DIR` | `AZURE_MCP_CONTAINER_EXPORT_DIR` | Absolute path prefix reported to clients in `file.path` metadata for JSONL exports |
 | `AZURE_MCP_MAX_SESSIONS` | `10` | Maximum simultaneous active subscription sessions (`1`–`100`) |
@@ -177,7 +178,7 @@ Connected MCP clients receive server instructions and ten tools covering profile
 
 | Symptom | Check |
 | --- | --- |
-| Startup fails | Verify `/config/.azure/profiles.toml` and `certificates/*.pem` are valid, non-symlink files readable by UID/GID `1000`, and `/tmp/azure-mcp` is writable by UID/GID `1000` |
+| Startup fails | Verify `/config/.azure/profiles.toml` and `certificates/*.pem` are valid, non-symlink files readable by UID/GID `1000`, and (when `AZURE_MCP_ENABLE_FILE_EXPORT=true`) `/tmp/azure-mcp` is writable by UID/GID `1000` |
 | `CONFIGURATION_ERROR` | Confirm `profiles.toml` uses valid UUIDs, no extra keys, an unencrypted RSA private key matching the certificate, and a valid `not_valid_before` date |
 | `AUTHENTICATION_ERROR` | Check `tenant_id` and `client_id`, verify the public certificate is uploaded to the Entra app, and confirm outbound HTTPS to `login.microsoftonline.com` |
 | `AZURE_ERROR` with `http_status: 403` | The Entra service principal lacks Azure RBAC permission for that ARM operation; verify role assignments including `Microsoft.Resources/subscriptions/read` |
