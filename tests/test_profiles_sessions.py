@@ -8,7 +8,7 @@ import pytest
 
 from server import parse_allowed_hosts, parse_port
 from src import configuration, sessions
-from src.configuration import Profiles, ServiceError, parse_export_dir
+from src.configuration import Profiles, ServiceError, Settings, parse_bool, parse_export_dir
 from src.operations import ARM_ENDPOINT
 from src.queries import Query
 from src.security import Redactor
@@ -266,3 +266,14 @@ def test_runtime_port_allowed_hosts_and_export_dir_parsing():
     for bad in ("relative/path", "/exports/../escape"):
         with pytest.raises(ValueError, match="AZURE_MCP_CLIENT_EXPORT_DIR"):
             parse_export_dir(bad)
+
+
+def test_parse_bool_and_file_export_env(monkeypatch):
+    assert parse_bool("", env_var="AZURE_MCP_ENABLE_FILE_EXPORT", default=True) is True
+    assert parse_bool("true", env_var="AZURE_MCP_ENABLE_FILE_EXPORT", default=False) is True
+    assert parse_bool(" FALSE ", env_var="AZURE_MCP_ENABLE_FILE_EXPORT", default=True) is False
+    for invalid in ("1", "0", "yes", "off"):
+        with pytest.raises(ValueError, match="AZURE_MCP_ENABLE_FILE_EXPORT"):
+            parse_bool(invalid, env_var="AZURE_MCP_ENABLE_FILE_EXPORT", default=True)
+    monkeypatch.setenv("AZURE_MCP_ENABLE_FILE_EXPORT", "false")
+    assert Settings.from_env().enable_file_export is False

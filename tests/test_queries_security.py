@@ -2,6 +2,7 @@ import asyncio
 import base64
 import json
 import os
+import re
 import threading
 import time
 
@@ -271,3 +272,99 @@ async def test_invalid_identity_argument_is_not_reflected(service):
     )
     assert result.isError and result.structuredContent["error"]["code"] == "INVALID_ARGUMENT"
     assert "must-not-be-reflected" not in result.model_dump_json()
+
+
+async def test_disabled_file_export_omits_advertisement_and_skips_export_dir(
+    tmp_path, profile_files, monkeypatch
+):
+    from server import Service
+    from src import sessions
+    from src.configuration import Profiles, Settings
+    from src.security import Redactor
+    from tests.conftest import stub_client
+
+    monkeypatch.setattr(sessions, "certificate_client", stub_client)
+    missing_dir = tmp_path / "does-not-exist"
+    redactor = Redactor()
+    settings = Settings(enable_file_export=False, export_dir=missing_dir)
+    service = Service(settings, Profiles(redactor, profile_files), redactor)
+    assert service.exports is None
+    mcp = create_mcp(service)
+    assert not re.search(r"\bfiles?\b|\bexports?\b", mcp.instructions or "", re.IGNORECASE)
+
+    tools = await mcp.list_tools()
+    for tool in tools:
+        assert not re.search(r"\bfiles?\b|\bexports?\b", tool.description or "", re.IGNORECASE)
+
+    opened = service.sessions.open("first")["session_id"]
+    try:
+        with pytest.raises(ServiceError) as direct_error:
+            service.queries.call(query(opened, output="file"))
+        assert direct_error.value.code == "INVALID_ARGUMENT"
+
+        with pytest.raises(ServiceError) as limit_error:
+            service.queries.call(query(opened, max_bytes=32 * 1024 * 1024))
+        assert limit_error.value.code == "INVALID_LIMIT"
+        assert "file" not in str(limit_error.value).lower()
+
+        mock_responses(
+            service,
+            opened,
+            lambda request: httpx.Response(200, json={"value": [{"k": "x" * 2000}]}),
+        )
+        with pytest.raises(ServiceError) as page_error:
+            service.queries.call(query(opened, max_bytes=1024))
+        assert page_error.value.code == "RESPONSE_LIMIT"
+        assert "file" not in str(page_error.value).lower()
+
+        rejected_call = await mcp.call_tool(
+            "azure_call",
+            {
+                "request": {
+                    "session_id": opened,
+                    "service": "compute",
+                    "operation": "list_virtual_machines",
+                    "output": "file",
+                }
+            },
+        )
+        assert rejected_call.isError
+        assert rejected_call.structuredContent["error"]["code"] == "INVALID_ARGUMENT"
+
+        batch = await mcp.call_tool(
+            "azure_batch_call",
+            {
+                "requests": [
+                    {
+                        "session_id": opened,
+                        "service": "compute",
+                        "operation": "list_virtual_machines",
+                        "output": "file",
+                    }
+                ]
+            },
+        )
+        assert batch.structuredContent["results"][0]["is_error"] is True
+        assert (
+            batch.structuredContent["results"][0]["result"]["error"]["code"] == "INVALID_ARGUMENT"
+        )
+
+        mock_responses(
+            service, opened, lambda request: httpx.Response(200, json={"value": [{"name": "vm-1"}]})
+        )
+        inline = await mcp.call_tool(
+            "azure_call",
+            {
+                "request": {
+                    "session_id": opened,
+                    "service": "compute",
+                    "operation": "list_virtual_machines",
+                    "output": "inline",
+                }
+            },
+        )
+        assert not inline.isError
+        assert inline.structuredContent["pages"][0]["value"] == [{"name": "vm-1"}]
+        assert not missing_dir.exists()
+    finally:
+        service.sessions.close(opened)
