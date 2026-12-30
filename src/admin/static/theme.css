@@ -1,0 +1,16 @@
+/* Accent colours for this service. */
+:root {
+  --accent: #0f5cad;
+  --accent-hover: #0a4788;
+  --accent-soft: #e2edfa;
+  --on-accent: #ffffff;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --accent: #7db4f2;
+    --accent-hover: #a3cbf8;
+    --accent-soft: #16293f;
+    --on-accent: #07182b;
+  }
+}

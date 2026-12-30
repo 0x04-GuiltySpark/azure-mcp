@@ -13,9 +13,11 @@ from cryptography.x509.oid import NameOID
 
 from server import Service
 from src import sessions
-from src.configuration import Profiles, Settings
+from src.configuration import ENV_PREFIX, SERVICE, Profiles, Settings
 from src.security import Redactor
 from src.sessions import ArmClient
+from src.vault import Vault
+from tests.admin_fixture import SHARED_SECRET, VAULT_KEY, Accounts, AdminInterface, serve_vault
 
 TENANT = "11111111-1111-1111-1111-111111111111"
 CLIENT = "22222222-2222-2222-2222-222222222222"
@@ -24,7 +26,7 @@ SECOND = "44444444-4444-4444-4444-444444444444"
 ACCESS_TOKEN = "synthetic-sensitive-access-token"
 
 
-def synthetic_pem(expired=False, valid_days=90):
+def synthetic_pem(expired=False, valid_days=90, starts_in=-2):
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "offline-test")])
     now = datetime.now(UTC)
@@ -34,7 +36,7 @@ def synthetic_pem(expired=False, valid_days=90):
         .issuer_name(name)
         .public_key(key.public_key())
         .serial_number(x509.random_serial_number())
-        .not_valid_before(now - timedelta(days=2))
+        .not_valid_before(now + timedelta(days=starts_in))
         .not_valid_after(now + timedelta(days=-1 if expired else valid_days))
         .sign(key, hashes.SHA256())
     )
@@ -43,16 +45,24 @@ def synthetic_pem(expired=False, valid_days=90):
     ) + certificate.public_bytes(serialization.Encoding.PEM)
 
 
-def write_profiles(directory: Path):
-    directory.mkdir(exist_ok=True)
-    (directory / "certificates").mkdir(exist_ok=True)
-    (directory / "certificates/reporter.pem").write_bytes(synthetic_pem())
-    (directory / "profiles.toml").write_text(
-        "\n".join(
-            f'[profiles.{name}]\ntenant_id="{TENANT}"\nclient_id="{CLIENT}"\nsubscription_id="{subscription}"\ncertificate="reporter.pem"\n'
+def account_payload(pem: bytes | None = None):
+    auth = {
+        "type": "certificate_pem",
+        "pem": (pem or synthetic_pem()).decode(),
+        "label": "reporter",
+    }
+    return {
+        "schema_version": 1,
+        "profiles": {
+            name: {
+                "tenant_id": TENANT,
+                "client_id": CLIENT,
+                "subscription_id": subscription,
+                "auth": dict(auth),
+            }
             for name, subscription in (("first", FIRST), ("second", SECOND))
-        )
-    )
+        },
+    }
 
 
 class FakeCredential:
@@ -96,21 +106,43 @@ def stub_client(profile, settings, redactor):
 
 
 @pytest.fixture
-def profile_files(tmp_path):
-    directory = tmp_path / "azure"
-    write_profiles(directory)
-    return directory
+def accounts():
+    return Accounts(account_payload())
 
 
 @pytest.fixture
-def service(tmp_path, profile_files, monkeypatch):
+def admin(tmp_path):
+    """A running pull endpoint, its vault and the settings an MCP service needs to use it."""
+    directory = tmp_path / "data"
+    directory.mkdir(mode=0o700)
+    vault = Vault(SERVICE, VAULT_KEY, directory)
+    vault.update("", lambda current: account_payload())
+    with serve_vault(vault) as url:
+        yield SimpleNamespace(
+            vault=vault,
+            environment={
+                f"{ENV_PREFIX}_ADMIN_URL": url,
+                f"{ENV_PREFIX}_SHARED_SECRET": SHARED_SECRET.hex(),
+            },
+        )
+
+
+@pytest.fixture
+def admin_ui(tmp_path):
+    directory = tmp_path / "admin-data"
+    directory.mkdir(mode=0o700)
+    return AdminInterface(directory, account_payload())
+
+
+@pytest.fixture
+def service(tmp_path, accounts, monkeypatch):
     monkeypatch.setattr(sessions, "certificate_client", stub_client)
     directory = tmp_path / "exports"
     directory.mkdir(mode=0o700)
     redactor = Redactor()
     instance = Service(
         Settings(export_dir=directory, client_export_dir=Path("/exports/azure-mcp")),
-        Profiles(redactor, profile_files),
+        Profiles(redactor, accounts.client()),
         redactor,
     )
     yield instance

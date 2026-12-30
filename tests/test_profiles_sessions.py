@@ -1,3 +1,5 @@
+import hashlib
+import json
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -5,49 +7,88 @@ from types import ModuleType
 
 import httpx
 import pytest
+from cryptography import x509
+from cryptography.hazmat.primitives import serialization
 
 from server import parse_allowed_hosts, parse_port
 from src import configuration, sessions
-from src.configuration import Profiles, ServiceError, Settings, parse_bool, parse_export_dir
+from src.configuration import (
+    InvalidEntry,
+    Profiles,
+    ServiceError,
+    Settings,
+    parse_bool,
+    parse_client_export_dir,
+    parse_payload,
+)
 from src.operations import ARM_ENDPOINT
 from src.queries import Query
 from src.security import Redactor
-from tests.conftest import FIRST, TENANT, mock_responses, synthetic_pem
+from tests.conftest import FIRST, TENANT, account_payload, mock_responses, synthetic_pem
 
 
-def test_profile_metadata_and_private_data(profile_files):
-    profiles = Profiles(Redactor(), profile_files).read()
+def test_profile_metadata_and_private_data(accounts):
+    profiles = Profiles(Redactor(), accounts.client()).read()
     assert set(profiles) == {"first", "second"}
-    assert profiles["first"].metadata()["subscription_id"] == FIRST
+    metadata = profiles["first"].metadata()
+    assert metadata["subscription_id"] == FIRST
+    assert metadata["certificate_label"] == "reporter"
+    certificate = x509.load_pem_x509_certificate(profiles["first"].certificate_data)
+    assert (
+        metadata["certificate_thumbprint"]
+        == hashlib.sha256(certificate.public_bytes(serialization.Encoding.DER)).hexdigest()
+    )
     assert "PRIVATE KEY" not in repr(profiles["first"])
-    assert "certificate_data" not in profiles["first"].metadata()
+    assert "certificate_data" not in metadata
+
+
+def _mismatched_pem():
+    key = synthetic_pem().split(b"-----BEGIN CERTIFICATE-----")[0]
+    certificate = synthetic_pem().split(b"-----BEGIN CERTIFICATE-----")[1]
+    return (key + b"-----BEGIN CERTIFICATE-----" + certificate).decode()
 
 
 @pytest.mark.parametrize(
-    "edit", ["missing", "mismatch", "traversal", "symlink", "unknown", "malformed"]
+    "change",
+    [
+        {"tenant_id": "private-value"},
+        {"subscription_id": FIRST.replace("3", "A")},
+        {"endpoint": "https://attacker.invalid"},
+        {"auth": "private-value"},
+        {"auth": {"type": "certificate_pem", "label": "x", "pem": "private-value"}},
+        {"auth": {"type": "certificate_pem", "label": "<private>", "pem": "private-value"}},
+        {"auth": {"type": "certificate_pem", "label": "x", "pem": _mismatched_pem()}},
+        {"auth": {"type": "certificate_pem", "label": "x", "pem": "x" * 65537}},
+    ],
 )
-def test_invalid_profiles_fail_closed(profile_files, edit, tmp_path):
-    pem = profile_files / "certificates/reporter.pem"
-    config = profile_files / "profiles.toml"
-    if edit == "missing":
-        pem.unlink()
-    elif edit == "mismatch":
-        original = pem.read_bytes().split(b"-----BEGIN CERTIFICATE-----")[1]
-        other_key = synthetic_pem().split(b"-----BEGIN CERTIFICATE-----")[0]
-        pem.write_bytes(other_key + b"-----BEGIN CERTIFICATE-----" + original)
-    elif edit == "traversal":
-        config.write_text(config.read_text().replace("reporter.pem", "../reporter.pem"))
-    elif edit == "symlink":
-        outside = tmp_path / "outside.pem"
-        outside.write_bytes(pem.read_bytes())
-        pem.unlink()
-        pem.symlink_to(outside)
-    elif edit == "unknown":
-        config.write_text(config.read_text() + 'endpoint="https://attacker.invalid"\n')
-    else:
-        config.write_text('PRIVATE KEY malformed "')
-    with pytest.raises(ServiceError, match="Cannot read valid"):
-        Profiles(Redactor(), profile_files).read()
+def test_malformed_entries_are_rejected_without_their_values(change):
+    payload = account_payload()
+    payload["profiles"]["first"] |= change
+    with pytest.raises(InvalidEntry) as error:
+        parse_payload(payload, Redactor())
+    assert "first" in str(error.value)
+    assert "private-value" not in str(error.value) and "BEGIN" not in str(error.value)
+
+
+def test_unknown_sign_in_types_do_not_hide_supported_profiles():
+    payload = account_payload()
+    payload["profiles"]["second"]["auth"] = {"type": "future"}
+    assert set(parse_payload(payload, Redactor())) == {"first"}
+
+
+def test_empty_vault_is_reported(accounts):
+    accounts.payload["profiles"] = {}
+    available, warnings = Profiles(Redactor(), accounts.client()).load()
+    assert available == {} and warnings[0]["code"] == "VAULT_EMPTY"
+
+
+def test_reformatted_and_partial_private_keys_are_redacted(accounts):
+    redactor = Redactor()
+    Profiles(redactor, accounts.client()).read()
+    pem = accounts.payload["profiles"]["first"]["auth"]["pem"]
+    line = pem.splitlines()[5]
+    for text in (pem, json.dumps(pem), pem.replace("\n", "\r\n"), f"error near {line}"):
+        assert line in text and line not in redactor.text(text)
 
 
 def test_no_default_identity_or_ambient_credentials(service, monkeypatch):
@@ -57,7 +98,7 @@ def test_no_default_identity_or_ambient_credentials(service, monkeypatch):
     assert caught.value.code == "INVALID_PROFILE"
 
 
-def test_certificate_provider_is_explicit(profile_files, monkeypatch):
+def test_certificate_provider_is_explicit(accounts, monkeypatch):
     azure, identity = ModuleType("azure"), ModuleType("azure.identity")
     calls = []
 
@@ -71,7 +112,7 @@ def test_certificate_provider_is_explicit(profile_files, monkeypatch):
     identity.CertificateCredential = Credential
     monkeypatch.setitem(__import__("sys").modules, "azure", azure)
     monkeypatch.setitem(__import__("sys").modules, "azure.identity", identity)
-    profile = Profiles(Redactor(), profile_files).select("first")
+    profile = Profiles(Redactor(), accounts.client()).select("first")
     client = sessions.certificate_client(profile, sessions.Settings(), Redactor())
     client.close()
     assert calls[0]["tenant_id"] == TENANT
@@ -119,9 +160,9 @@ def test_wrong_subscription_closes_client(service, monkeypatch):
     assert clients[0].credential.closed and service.sessions.list() == []
 
 
-def test_certificate_snapshot_survives_config_change(service, opened, profile_files):
+def test_certificate_snapshot_survives_config_change(service, opened, accounts):
     before = service.sessions._sessions[opened].profile.certificate_data
-    (profile_files / "certificates/reporter.pem").write_bytes(synthetic_pem())
+    accounts.payload = account_payload()
     assert service.sessions._sessions[opened].profile.certificate_data == before
     assert service.profiles.select("first").certificate_data != before
 
@@ -154,7 +195,7 @@ def test_session_busy_limit_and_token_refresh(service, opened):
     "days,status",
     [(31, "valid"), (30, "expiring"), (1, "expiring"), (0, "expired"), (-1, "expired")],
 )
-def test_certificate_warning_boundaries(profile_files, monkeypatch, days, status):
+def test_certificate_warning_boundaries(accounts, monkeypatch, days, status):
     now = datetime.now(UTC)
 
     class Clock(datetime):
@@ -163,7 +204,7 @@ def test_certificate_warning_boundaries(profile_files, monkeypatch, days, status
             return now
 
     monkeypatch.setattr(configuration, "datetime", Clock)
-    profile = Profiles(Redactor(), profile_files).select("first")
+    profile = Profiles(Redactor(), accounts.client()).select("first")
     profile = replace(profile, certificate_expires=(now + timedelta(days=days)).isoformat())
     metadata = profile.metadata()
     assert metadata["certificate_status"] == status
@@ -178,15 +219,15 @@ def test_certificate_warning_boundaries(profile_files, monkeypatch, days, status
         assert warning["expires_at"] == profile.certificate_expires
         assert warning["renewal"]["guide"] == "README.md#renew-a-certificate"
         assert warning["renewal"]["client_id"] == profile.client_id
-        assert warning["renewal"]["current_certificate_file"] == "certificates/reporter.pem"
+        assert warning["renewal"]["certificate_thumbprint"] == profile.certificate_thumbprint
         assert "--append" in warning["renewal"]["steps"][2]
-        assert "profiles.first" in warning["renewal"]["steps"][3]
+        assert "admin service" in warning["renewal"]["steps"][3]
 
 
 def test_expired_profile_remains_discoverable_and_open_does_not_authenticate(
-    service, profile_files, monkeypatch
+    service, accounts, monkeypatch
 ):
-    (profile_files / "certificates/reporter.pem").write_bytes(synthetic_pem(expired=True))
+    accounts.payload = account_payload(synthetic_pem(expired=True))
 
     def unexpected_authentication(*args):
         pytest.fail("An expired certificate must not authenticate")
@@ -197,11 +238,12 @@ def test_expired_profile_remains_discoverable_and_open_does_not_authenticate(
     with pytest.raises(ServiceError) as caught:
         service.sessions.open("first")
     assert caught.value.code == "CERTIFICATE_EXPIRED"
-    assert caught.value.details["certificate_warning"]["renewal"]["config_file"] == "profiles.toml"
+    renewal = caught.value.details["certificate_warning"]["renewal"]
+    assert renewal["certificate_label"] == "reporter"
 
 
-async def test_expiry_warning_on_discovery_reads_and_session_info(service, profile_files):
-    (profile_files / "certificates/reporter.pem").write_bytes(synthetic_pem(valid_days=7))
+async def test_expiry_warning_on_discovery_reads_and_session_info(service, accounts):
+    accounts.payload = account_payload(synthetic_pem(valid_days=7))
     listed = service.result({"profiles": [p.metadata() for p in service.profiles.read().values()]})
     assert len(listed.structuredContent["warnings"]) == 2
     opened = await service.invoke(lambda: service.sessions.open("first"))
@@ -252,7 +294,7 @@ def test_runtime_port_allowed_hosts_and_export_dir_parsing():
     assert parse_port("8000") == 8000
     assert parse_port(" 9001 ") == 9001
     for bad in ("", "0", "65536", "abc", "-1"):
-        with pytest.raises(ValueError, match="PORT"):
+        with pytest.raises(ValueError, match="AZURE_MCP_PORT"):
             parse_port(bad)
 
     hosts, origins = parse_allowed_hosts(8080, "azure, azure-mcp:8080, localhost:*")
@@ -261,11 +303,11 @@ def test_runtime_port_allowed_hosts_and_export_dir_parsing():
     assert "http://azure:8080" in origins
     assert hosts.count("localhost:*") == 1
 
-    assert parse_export_dir("") == Path("/tmp/azure-mcp")
-    assert parse_export_dir("/exports/custom") == Path("/exports/custom")
+    assert parse_client_export_dir("") == Path("/tmp/azure-mcp")
+    assert parse_client_export_dir("/exports/custom") == Path("/exports/custom")
     for bad in ("relative/path", "/exports/../escape"):
         with pytest.raises(ValueError, match="AZURE_MCP_CLIENT_EXPORT_DIR"):
-            parse_export_dir(bad)
+            parse_client_export_dir(bad)
 
 
 def test_parse_bool_and_file_export_env(monkeypatch):

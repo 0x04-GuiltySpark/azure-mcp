@@ -17,26 +17,28 @@ from mcp.types import CallToolResult, TextContent, ToolAnnotations
 from pydantic import ValidationError
 from starlette.responses import JSONResponse
 
-from src.configuration import Profiles, ServiceError, Settings
+from src.configuration import ENV_PREFIX, SERVICE, Profiles, ServiceError, Settings
 from src.exports import Exports
 from src.http_boundary import SanitisedHTTP
+from src.keys import SettingError, read_key
 from src.operations import OPERATIONS, select_operation
 from src.queries import InlineQuery, Queries, Query
 from src.security import Redactor, configure_logging
 from src.sessions import Sessions
+from src.transfer import VaultClient, parse_admin_url
 
 DEFAULT_PORT = 8000
 logger = logging.getLogger("azure_mcp")
 
 
 def parse_port(raw: str | None = None) -> int:
-    value = os.environ.get("PORT", str(DEFAULT_PORT)) if raw is None else raw
+    value = os.environ.get("AZURE_MCP_PORT", str(DEFAULT_PORT)) if raw is None else raw
     value = value.strip()
     if not value.isdigit():
-        raise ValueError("PORT must be an integer between 1 and 65535.")
+        raise ValueError("AZURE_MCP_PORT must be an integer between 1 and 65535.")
     port = int(value)
     if not 1 <= port <= 65535:
-        raise ValueError("PORT must be an integer between 1 and 65535.")
+        raise ValueError("AZURE_MCP_PORT must be an integer between 1 and 65535.")
     return port
 
 
@@ -75,6 +77,7 @@ class Service:
             for identity in identities
             if "certificate_warning" in identity
         ]
+        warnings = value.get("warnings", []) + warnings
         if warnings:
             value = value | {"warnings": warnings}
         safe = self.redactor.data(value)
@@ -188,7 +191,7 @@ def create_mcp(service, port: int = DEFAULT_PORT, allowed_hosts_raw: str | None 
             "tenant/client/subscription. Every Azure read requires its session_id. Reopen that "
             "same profile after expiry or restart. Certificate expiry warnings include expiry "
             "metadata and renewal guidance. Expired certificates prevent authentication. "
-            "Certificate renewal is managed externally to the MCP service. Only the reviewed "
+            "Certificates are managed in the separate admin service. Only the reviewed "
             f"read catalogue is available; Azure RBAC controls access. {output_guidance}"
         ),
         transport_security=TransportSecuritySettings(
@@ -205,9 +208,13 @@ def create_mcp(service, port: int = DEFAULT_PORT, allowed_hosts_raw: str | None 
     @mcp.tool(annotations=inspection)
     async def azure_list_profiles() -> CallToolResult:
         """List configured reporting profiles without exposing certificates or tokens."""
-        return await run(
-            lambda: {"profiles": [p.metadata() for p in service.profiles.read().values()]}
-        )
+
+        def profiles():
+            available, warnings = service.profiles.load()
+            result = {"profiles": [profile.metadata() for profile in available.values()]}
+            return result | ({"warnings": warnings} if warnings else {})
+
+        return await run(profiles)
 
     @mcp.tool(annotations=inspection)
     async def azure_audit_permissions(actions: list[str]) -> CallToolResult:
@@ -376,14 +383,32 @@ def create_app(service: Service, port: int = DEFAULT_PORT, allowed_hosts_raw: st
     )
 
 
+def create_vault_client(redactor: Redactor) -> VaultClient:
+    name = f"{ENV_PREFIX}_ADMIN_URL"
+    url = parse_admin_url(os.environ.get(name, ""), name=name)
+    return VaultClient(url, read_key(f"{ENV_PREFIX}_SHARED_SECRET", redactor), SERVICE)
+
+
+def report_startup_profiles(profiles: Profiles) -> None:
+    """Report the first pull without preventing startup; later requests pull again."""
+    try:
+        available, warnings = profiles.load()
+    except ServiceError as error:
+        logger.error("Accounts are unavailable: %s", error)
+        return
+    logger.info("profiles=%d", len(available))
+    for warning in warnings:
+        logger.warning("%s: %s", warning["code"], warning["message"])
+
+
 def main():
     redactor = Redactor()
     configure_logging(redactor)
     try:
         port = parse_port()
         settings = Settings.from_env()
-        profiles = Profiles(redactor)
-        profiles.read()
+        profiles = Profiles(redactor, create_vault_client(redactor))
+        report_startup_profiles(profiles)
         service = Service(settings, profiles, redactor)
         uvicorn.run(
             create_app(service, port=port),
@@ -392,9 +417,12 @@ def main():
             log_config=None,
             access_log=False,
         )
+    except SettingError as error:
+        logger.error("Azure MCP startup failed: %s", error)
+        raise SystemExit(1) from None
     except Exception:
         logger.error(
-            "Azure MCP startup failed; check profiles, certificates, settings and export-directory ownership when file export is enabled. No private configuration printed."
+            "Azure MCP startup failed; check settings and export-directory ownership when file export is enabled. No private configuration printed."
         )
         raise SystemExit(1) from None
 

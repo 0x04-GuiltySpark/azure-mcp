@@ -6,7 +6,7 @@ All Azure subscription reads require an explicit `session_id` returned by `azure
 
 | Tool | Purpose | Read-only | Inputs |
 | --- | --- | --- | --- |
-| `azure_list_profiles` | List configured subscription profiles and certificate expiry metadata from `/config/.azure` | Yes | None |
+| `azure_list_profiles` | List configured subscription profiles and certificate expiry metadata collected from the admin service, with any warnings | Yes | None |
 | `azure_audit_permissions` | Compare up to 1000 explicit `/read` RBAC actions against the supported catalogue (offline; does not verify live RBAC) | Yes | `actions` (list of strings) |
 | `azure_open_session` | Authenticate with the selected RSA certificate and verify subscription and tenant against ARM | No (creates session) | `profile` |
 | `azure_list_sessions` | List active sessions and their verified subscription identities | Yes | None |
@@ -34,7 +34,7 @@ All Azure subscription reads require an explicit `session_id` returned by `azure
 
 - **`inline`:** Collects ARM pages up to `max_results`, `max_bytes` (max `16 MiB`), `AZURE_MCP_REQUEST_TIMEOUT` or 10000 pages. Returns `pages`, `pages_returned`, `results_returned`, `complete`, and a `continuation_token` if more data remains.
 - **`paginated`:** Returns at most one ARM page and a `continuation_token` if further items or pages remain.
-- **`file` (optional; requires `AZURE_MCP_ENABLE_FILE_EXPORT=true` and a shared export directory):** Streams sanitised pages line-by-line into a private `0600` JSONL file inside the configured container export directory (without symlinks or overwrites) and returns `file` metadata (`path`, `bytes`, `format`) prefixed with `AZURE_MCP_CLIENT_EXPORT_DIR`. Clients without shared filesystem access should use `inline` or `paginated`, or deploy with `AZURE_MCP_ENABLE_FILE_EXPORT=false` so `file` is omitted from tool descriptions and server instructions. Each JSONL line is `{"data": <arm-page>}` for optional local inspection with tools such as `jq`.
+- **`file` (optional; requires `AZURE_MCP_ENABLE_FILE_EXPORT=true` and a shared export directory):** Streams sanitised pages line-by-line into a private `0600` JSONL file inside `/tmp/azure-mcp` (without symlinks or overwrites) and returns `file` metadata (`path`, `bytes`, `format`) prefixed with `AZURE_MCP_CLIENT_EXPORT_DIR`. Clients without shared filesystem access should use `inline` or `paginated`, or deploy with `AZURE_MCP_ENABLE_FILE_EXPORT=false` so `file` is omitted from tool descriptions and server instructions. Each JSONL line is `{"data": <arm-page>}` for optional local inspection with tools such as `jq`.
 - **Pagination safety:** Every `nextLink` returned by ARM is validated to stay on `https://management.azure.com` with the exact original subscription path, `api-version` and query parameters (permitting only standard ARM skip/continuation tokens). Redirects are disabled (`follow_redirects=False`), upstream pages are capped at `16 MiB`, and pagination loops are rejected.
 - **Container logs (`container_instances` / `get_container_logs`):** Defaults to `tail=40`, accepts integers `1`–`200` (with optional boolean `timestamps`, default `true`), redacts bearer tokens, passwords and signed URLs *before* truncation, and enforces both the requested line tail and a `32 KiB` byte ceiling locally even if upstream ignores `tail`. Refresh the read to follow progress; no streaming attach or shell execution exists.
 
@@ -45,15 +45,24 @@ All Azure subscription reads require an explicit `session_id` returned by `azure
 - **Certificate expiry warnings:** Within 30 days of certificate expiry, `azure_list_profiles`, session tools and `azure_call` responses include a top-level `warnings` array with `CERTIFICATE_EXPIRING` or `CERTIFICATE_EXPIRED` metadata and renewal steps. Expired certificates are rejected before contacting Microsoft Entra or ARM.
 - **No automatic retries:** Entra credential acquisition and ARM HTTP requests do not automatically retry on failure.
 
+## Account warnings
+
+Listing profiles returns a `warnings` array, and opening an unknown profile includes the same warnings, when accounts may be missing or out of date:
+
+| Code | Meaning |
+| --- | --- |
+| `VAULT_UNAVAILABLE` | The admin service cannot be reached. Results use the accounts last received, at `last_pulled_at`, or none if that is `null` |
+| `VAULT_EMPTY` | The admin service has no usable profiles |
+
 ## Structured error codes
 
 | Code | Meaning |
 | --- | --- |
-| `CONFIGURATION_ERROR` | Dedicated `/config/.azure/profiles.toml` or `certificates/*.pem` is missing, unreadable, symlinked, malformed or has a mismatched/not-yet-valid RSA certificate |
-| `INVALID_PROFILE` | Requested profile does not exist in `profiles.toml` (there is no default identity) |
-| `CERTIFICATE_EXPIRED` | Profile's local X.509 certificate has passed its expiry date; renew the certificate and reopen the session |
+| `CONFIGURATION_ERROR` | The admin service rejected this service's shared secret or returned an invalid response |
+| `INVALID_PROFILE` | Requested profile does not exist in the admin service (there is no default identity) |
+| `CERTIFICATE_EXPIRED` | Profile's X.509 certificate has passed its expiry date; renew the certificate and reopen the session |
 | `AUTHENTICATION_ERROR` | Microsoft Entra certificate authentication failed (`tenant_id`, `client_id`, registration or connectivity) |
-| `IDENTITY_MISMATCH` | ARM subscription or tenant ID returned during session verification did not match `profiles.toml` |
+| `IDENTITY_MISMATCH` | ARM subscription or tenant ID returned during session verification did not match the selected profile |
 | `SESSION_REQUIRED` | Empty or missing `session_id` |
 | `SESSION_NOT_FOUND` | Unknown, closed or post-restart lost session; reopen explicitly and verify identity |
 | `SESSION_EXPIRED` | Session idle timeout elapsed; reopen explicitly and verify identity |

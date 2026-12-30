@@ -60,11 +60,16 @@ class Redactor:
         with self._lock:
             self._values.update(value for value in values if isinstance(value, str) and value)
 
-    def text(self, value: str) -> str:
+    def known(self, value: str) -> str:
+        """Replace registered values only, leaving markup and ordinary text unchanged."""
         with self._lock:
             values = sorted(self._values, key=len, reverse=True)
         for secret in values:
             value = value.replace(secret, REDACTED)
+        return value
+
+    def text(self, value: str) -> str:
+        value = self.known(value)
         # Do not expose signed dump/log URLs or bearer tokens embedded in log text.
         value = re.sub(
             r"(?i)https?://[^\s\"'<>]+",

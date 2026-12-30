@@ -1,8 +1,8 @@
 # Optional Azure identity and RBAC setup
 
-**Stop here if you already have a suitable Microsoft Entra application, read-only Azure RBAC role assignment and matching RSA certificate/private-key PEM.** Use the [existing-identity configuration](../README.md#configure-azure-authentication) instead. The commands below create Azure resources and are not needed when reusing existing credentials.
+**Stop here if you already have a suitable Microsoft Entra application, read-only Azure RBAC role assignment and matching RSA certificate/private-key PEM.** [Add them in the web interface](../README.md#configure-azure-authentication) instead. The commands below create Azure resources and are not needed when reusing existing credentials.
 
-Start in your private `.azure` configuration directory. Creating resources requires Microsoft Entra application/service-principal permissions and Azure role-definition/assignment permissions. Set the target subscription first:
+Start in a private temporary directory on a machine with Azure CLI and OpenSSL. Creating resources requires Microsoft Entra application/service-principal permissions and Azure role-definition/assignment permissions. Set the target subscription first:
 
 ```bash
 umask 077
@@ -77,7 +77,7 @@ az ad app credential reset --id "$client_id" --append \
   --display-name azure-mcp --output none
 ```
 
-Only the public `.crt` file is uploaded to Microsoft Entra. Back up the combined `.pem` (containing the private key) securely in your password manager or vault.
+Only the public `.crt` file is uploaded to Microsoft Entra. Upload the combined `.pem` in the web interface, keep a secure backup in your password manager, then delete the local `.key` and `.pem` files.
 
 ## Assign the role
 
@@ -100,13 +100,14 @@ az role assignment create --subscription "$subscription_id" \
 
 ## Renew a certificate
 
-Profile discovery, session metadata and read responses report the local PEM's expiry date and remaining days. From 30 days before expiry, tool responses include `CERTIFICATE_EXPIRING` warnings with renewal steps. After expiry, profiles remain discoverable, but opening sessions or running reads returns `CERTIFICATE_EXPIRED`. These checks inspect the local certificate's `not_valid_after` timestamp rather than Entra credential revocation.
+Profile discovery, session metadata and read responses report the certificate's expiry date and remaining days. From 30 days before expiry, tool responses include `CERTIFICATE_EXPIRING` warnings with renewal steps. After expiry, profiles remain discoverable, but opening sessions or running reads returns `CERTIFICATE_EXPIRED`. These checks inspect the stored certificate's `not_valid_after` timestamp rather than Entra credential revocation.
 
-Using the existing `client_id` from the affected profile in `profiles.toml`, generate a replacement RSA key and certificate under unused filenames in your host `.azure` directory and upload only the public certificate with `--append` ([`az ad app credential reset`](https://learn.microsoft.com/en-us/cli/azure/ad/app/credential#az-ad-app-credential-reset)). This preserves the existing Entra application, service principal and Azure RBAC role assignments:
+Using the client ID shown for the affected certificate in the web interface, generate a replacement RSA key and certificate in a private temporary directory and upload only the public certificate with `--append` ([`az ad app credential reset`](https://learn.microsoft.com/en-us/cli/azure/ad/app/credential#az-ad-app-credential-reset)). This preserves the existing Entra application, service principal and Azure RBAC role assignments:
 
 ```bash
 umask 077
-client_id="<existing application/client ID from profiles.toml>"
+mkdir -p certificates
+client_id="<existing application/client ID>"
 renewal_name="reader-$(openssl rand -hex 8)"
 openssl req -x509 -newkey rsa:3072 -sha256 -nodes -days 365 \
   -subj '/CN=azure-mcp' \
@@ -120,4 +121,4 @@ az ad app credential reset --id "$client_id" --append \
   --display-name "$renewal_name" --output none
 ```
 
-After the upload succeeds, securely back up the new PEM, then either replace `certificates/<subscription-name>.pem` (mode `0600`) or update `certificate = "<renewal_name>.pem"` in `profiles.toml`. If several subscription profiles share this application credential, update each corresponding PEM or profile entry. Close and reopen the affected MCP sessions; existing sessions retain the certificate snapshot loaded when they were opened.
+After the upload succeeds, open the web interface, choose **Replace certificate** and select the new `.pem` file. If several profiles share this application, tick each one to update them together. Keep a secure backup of the PEM and delete the local `.key` and `.pem` files. Close and reopen the affected MCP sessions; existing sessions keep the certificate they started with. Once everything uses the new certificate, remove the old one from the Entra application.
