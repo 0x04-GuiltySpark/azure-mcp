@@ -61,7 +61,7 @@ Listing profiles returns a `warnings` array, and opening an unknown profile incl
 | `CONFIGURATION_ERROR` | The admin service rejected this service's shared secret or returned an invalid response |
 | `INVALID_PROFILE` | Requested profile does not exist in the admin service (there is no default identity) |
 | `CERTIFICATE_EXPIRED` | Profile's X.509 certificate has passed its expiry date; renew the certificate and reopen the session |
-| `AUTHENTICATION_ERROR` | Microsoft Entra certificate authentication failed (`tenant_id`, `client_id`, registration or connectivity) |
+| `AUTHENTICATION_ERROR` | Microsoft Entra did not accept the certificate, tenant or client ID (`entra_code` when supplied) |
 | `IDENTITY_MISMATCH` | ARM subscription or tenant ID returned during session verification did not match the selected profile |
 | `SESSION_REQUIRED` | Empty or missing `session_id` |
 | `SESSION_NOT_FOUND` | Unknown, closed or post-restart lost session; reopen explicitly and verify identity |
@@ -82,7 +82,8 @@ Listing profiles returns a `warnings` array, and opening an unknown profile incl
 | `EXPORT_ERROR` | Export directory write failed or path changed during writing |
 | `INVALID_BATCH` | `azure_batch_call` received zero or more than `AZURE_MCP_BATCH_MAX_CALLS` items |
 | `BATCH_RESPONSE_LIMIT` | Combined batch output exceeded `16 MiB` (item already executed) |
-| `SERVICE_BUSY` | `AZURE_MCP_MAX_CONCURRENCY` limit reached (`execution_started: false`) |
-| `AZURE_ERROR` | ARM returned a non-200 HTTP status (`http_status`, `request_id`; upstream error body withheld) |
-| `AZURE_NETWORK_ERROR` | ARM HTTP transport/TLS/timeout failure (no automatic replay attempted) |
+| `SERVICE_BUSY` | This server's own `AZURE_MCP_MAX_CONCURRENCY` limit was reached and nothing was sent to Azure (`execution_started: false`) |
+| `RATE_LIMITED` | Azure or Microsoft Entra is limiting requests. Wait `retry_after_seconds`, or at least a minute if it is absent, before any further call |
+| `AZURE_ERROR` | ARM returned another non-200 HTTP status (`http_status`, `request_id`, and `azure_code` or `retry_after_seconds` when supplied). The message explains what to check; Azure's own message is withheld |
+| `AZURE_NETWORK_ERROR` | Microsoft Entra or ARM could not be reached or did not respond in time (no automatic replay attempted) |
 | `INTERNAL_ERROR` | Unexpected failure with private configuration and upstream details withheld |

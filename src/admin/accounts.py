@@ -45,10 +45,7 @@ LABELS = {
     "pem": "PEM file",
     "label": "label",
 }
-TEST_FAILURES = {
-    "AUTHENTICATION_ERROR": "Microsoft Entra did not accept this certificate. Check the tenant and client IDs, and that the public certificate is uploaded to the application.",
-    "AZURE_ERROR": "Sign-in worked, but Azure refused to read the subscription. Check the subscription ID and that the application has a reader role on it.",
-}
+NOT_READABLE = "Sign-in worked, but Azure refused to read the subscription. Check the subscription ID and that the application has a reader role on it."
 CREATE_COMMAND = """openssl req -x509 -newkey rsa:3072 -sha256 -nodes \\
   -days 365 -subj "/CN=azure-mcp" \\
   -keyout reporter.key -out reporter.crt
@@ -72,7 +69,8 @@ def verify_profile(profile: Profile) -> str:
         opened = manager.open(profile.name)
         manager.close(opened["session_id"])
     except ServiceError as error:
-        raise CheckFailed(TEST_FAILURES.get(error.code, str(error))) from None
+        refused = error.code == "AZURE_ERROR" and error.details["http_status"] in (403, 404)
+        raise CheckFailed(NOT_READABLE if refused else str(error)) from None
     except Exception:
         raise CheckFailed("Azure could not be reached. Check outbound HTTPS access.") from None
     return opened["subscription_name"] or "an unnamed subscription"
