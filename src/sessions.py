@@ -10,6 +10,7 @@ from threading import RLock
 import httpx
 
 from src.configuration import Profile, ServiceError, Settings
+from src.errors import arm_failure, sign_in_failure
 from src.operations import ARM_SCOPE, OPERATIONS, build_url
 
 
@@ -25,11 +26,8 @@ class ArmClient:
     def get(self, url):
         try:
             token = self.credential.get_token(ARM_SCOPE).token
-        except Exception:
-            raise ServiceError(
-                "AUTHENTICATION_ERROR",
-                "Certificate authentication failed; check tenant/client IDs, certificate registration, expiry and Entra connectivity.",
-            ) from None
+        except Exception as error:
+            raise sign_in_failure(error) from None
         self.redactor.register(token)
         with self.http.stream("GET", url, headers={"Authorization": f"Bearer {token}"}) as response:
             chunks = bytearray()
@@ -41,13 +39,7 @@ class ArmClient:
                     )
                 chunks.extend(chunk)
             if response.status_code != 200:
-                # Do not echo Azure error bodies, URLs, challenge headers or credentials.
-                raise ServiceError(
-                    "AZURE_ERROR",
-                    "ARM read failed; check the reporting role, resource and service availability.",
-                    http_status=response.status_code,
-                    request_id=response.headers.get("x-ms-request-id"),
-                )
+                raise arm_failure(response, chunks)
             try:
                 result = json.loads(chunks)
                 if not isinstance(result, dict):

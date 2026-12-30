@@ -8,6 +8,7 @@ import time
 
 import httpx
 import pytest
+from azure.core.exceptions import ClientAuthenticationError, ServiceRequestError
 
 from server import create_mcp
 from src.configuration import ServiceError
@@ -204,6 +205,64 @@ def test_http_denial_redirect_and_network_failure_are_safe(service, opened):
     assert len(seen) == 1
 
 
+@pytest.mark.parametrize(
+    "status,headers,code,seconds,message",
+    [
+        (429, {"retry-after": "17"}, "RATE_LIMITED", 17, "at least 17 seconds"),
+        (429, {}, "RATE_LIMITED", None, "at least a minute"),
+        (429, {"retry-after": "Wed, 01 Jan 2020 00:00:00 GMT"}, "RATE_LIMITED", 0, "0 seconds"),
+        (403, {}, "AZURE_ERROR", None, "required_permission"),
+        (503, {"retry-after": "5"}, "AZURE_ERROR", 5, "had a problem"),
+        (409, {}, "AZURE_ERROR", None, "HTTP status 409"),
+    ],
+)
+async def test_azure_failures_say_what_to_do(
+    service, opened, status, headers, code, seconds, message
+):
+    seen = []
+
+    def handler(request):
+        seen.append(request)
+        body = {"error": {"code": "SomeAzureCode", "message": "private upstream response"}}
+        return httpx.Response(status, headers=headers, json=body)
+
+    mock_responses(service, opened, handler)
+    result = await service.invoke(lambda: service.queries.call(query(opened)))
+    error = result.structuredContent["error"]
+    assert result.isError and error["code"] == code and message in error["message"]
+    assert error.get("retry_after_seconds") == seconds
+    assert error["azure_code"] == "SomeAzureCode"
+    assert "private upstream" not in result.model_dump_json()
+    assert len(seen) == 1
+
+
+@pytest.mark.parametrize("body", [b"", b"[]", b'{"error": null}', b'{"error": {"code": "a b"}}'])
+def test_unusual_azure_error_bodies_are_not_repeated(service, opened, body):
+    mock_responses(service, opened, lambda request: httpx.Response(400, content=body))
+    with pytest.raises(ServiceError) as caught:
+        service.queries.call(query(opened))
+    assert caught.value.code == "AZURE_ERROR" and "azure_code" not in caught.value.details
+
+
+@pytest.mark.parametrize(
+    "text,cause,code,message",
+    [
+        ("AADSTS700016: private", None, "AUTHENTICATION_ERROR", "application was not found"),
+        ("AADSTS90055: private", None, "RATE_LIMITED", "limiting sign-in"),
+        ("private", None, "AUTHENTICATION_ERROR", "did not accept this certificate"),
+        ("private", ServiceRequestError("private"), "AZURE_NETWORK_ERROR", "could not be reached"),
+    ],
+)
+def test_sign_in_failures_are_distinguished(service, opened, text, cause, code, message):
+    def fail(scope):
+        raise ClientAuthenticationError(message=text) from cause
+
+    service.sessions._sessions[opened].client.credential.get_token = fail
+    with pytest.raises(ServiceError, match=message) as caught:
+        service.queries.call(query(opened))
+    assert caught.value.code == code and "private" not in str(caught.value)
+
+
 async def test_catalogue_and_argument_errors(service, opened):
     mcp = create_mcp(service)
     tools = await mcp.list_tools()
@@ -213,6 +272,7 @@ async def test_catalogue_and_argument_errors(service, opened):
         lambda: service.queries.call(Query.model_validate({"service": "compute"}))
     )
     assert result.isError and result.structuredContent["error"]["code"] == "INVALID_ARGUMENT"
+    assert "session_id: Field required" in result.structuredContent["error"]["message"]
 
 
 async def test_disconnect_keeps_capacity_held(service):

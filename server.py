@@ -18,6 +18,7 @@ from pydantic import ValidationError
 from starlette.responses import JSONResponse
 
 from src.configuration import ENV_PREFIX, SERVICE, Profiles, ServiceError, Settings
+from src.errors import network_failure
 from src.exports import Exports
 from src.http_boundary import SanitisedHTTP
 from src.keys import SettingError, read_key
@@ -98,7 +99,11 @@ class Service:
                 {
                     "error": {
                         "code": "SERVICE_BUSY",
-                        "message": "Concurrency limit reached; retry when active queries finish.",
+                        "message": (
+                            "This MCP server is already running its maximum number of queries "
+                            f"({self.settings.max_concurrency}), so this one was not sent to Azure. Retry when "
+                            "one finishes, or use azure_batch_call, which queues its own requests."
+                        ),
                         "execution_started": False,
                     }
                 },
@@ -113,20 +118,21 @@ class Service:
             return self.result(value)
         except ServiceError as error:
             details = {"code": error.code, "message": str(error)} | error.details
-        except ValidationError:
+        except ValidationError as error:
+            problems = "; ".join(
+                f"{'.'.join(map(str, item['loc'])) or 'request'}: {item['msg']}"
+                for item in error.errors(include_input=False, include_url=False)[:5]
+            )
             details = {
                 "code": "INVALID_ARGUMENT",
-                "message": "Arguments do not match the tool schema.",
+                "message": f"Arguments do not match the tool schema. {problems}",
             }
-        except httpx.TransportError:
-            details = {
-                "code": "AZURE_NETWORK_ERROR",
-                "message": "Azure connection failed; no automatic operation replay was attempted.",
-            }
-        except Exception:
+        except httpx.TransportError as error:
+            details = network_failure(error, self.settings.request_timeout)
+        except Exception as error:
             details = {
                 "code": "INTERNAL_ERROR",
-                "message": "Request failed; private configuration and upstream error details were withheld.",
+                "message": f"The MCP server failed unexpectedly ({type(error).__name__}). Details were withheld because they can contain private configuration.",
             }
         finally:
             self.capacity.release()
@@ -191,7 +197,8 @@ def create_mcp(service, port: int = DEFAULT_PORT, allowed_hosts_raw: str | None 
             "tenant/client/subscription. Every Azure read requires its session_id. Reopen that "
             "same profile after expiry or restart. Certificate expiry warnings include expiry "
             "metadata and renewal guidance. Expired certificates prevent authentication. "
-            "Certificates are managed in the separate admin service. Only the reviewed "
+            "Certificates are managed in the separate admin service. After RATE_LIMITED, wait "
+            "retry_after_seconds, or at least a minute if absent, before any further call. Only the reviewed "
             f"read catalogue is available; Azure RBAC controls access. {output_guidance}"
         ),
         transport_security=TransportSecuritySettings(

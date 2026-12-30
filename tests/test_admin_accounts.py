@@ -8,7 +8,8 @@ import pytest
 from src import sessions
 from src.admin import accounts
 from src.admin.accounts import CheckFailed, label_from, verify_profile
-from src.configuration import Profiles, ServiceError, parse_payload
+from src.configuration import Profiles, parse_payload
+from src.errors import sign_in_failure
 from src.security import Redactor
 from src.sessions import ArmClient
 from tests.admin_fixture import AdminInterface
@@ -192,6 +193,7 @@ def test_entries_from_newer_versions_survive_changes(admin_ui, checks):
         (200, {"subscriptionId": FIRST, "tenantId": TENANT, "displayName": "Prod"}, None),
         (200, {"subscriptionId": SECOND, "tenantId": TENANT}, "do not match"),
         (403, {"error": {"message": "private"}}, "reader role"),
+        (429, {"error": {"message": "private"}}, "limiting requests"),
     ],
 )
 def test_live_check_uses_the_session_identity_rules(monkeypatch, status, body, message):
@@ -218,7 +220,7 @@ def test_live_check_uses_the_session_identity_rules(monkeypatch, status, body, m
 
 def test_sign_in_failure_is_explained(monkeypatch):
     def fail(*args):
-        raise ServiceError("AUTHENTICATION_ERROR", "Certificate authentication failed.")
+        raise sign_in_failure(ValueError("private"))
 
     monkeypatch.setattr(sessions, "certificate_client", fail)
     with pytest.raises(CheckFailed, match="did not accept this certificate"):
