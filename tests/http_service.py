@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import httpx
 import uvicorn
 
-from server import Service, create_app
+from server import Service, create_app, create_vault_client
 from src import sessions
 from src.configuration import Profiles, Settings
 from src.security import Redactor, configure_logging
@@ -58,11 +58,12 @@ def _stub_client(profile, settings, redactor):
 redactor = Redactor()
 configure_logging(redactor)
 sessions.certificate_client = _stub_client
-port = int(sys.argv[3])
+port = int(sys.argv[2])
 service = Service(
-    Settings(export_dir=Path(sys.argv[2])), Profiles(redactor, Path(sys.argv[1])), redactor
+    Settings(export_dir=Path(sys.argv[1])),
+    Profiles(redactor, create_vault_client(redactor)),
+    redactor,
 )
-service.profiles.read()
 uvicorn.run(
     create_app(service, port=port),
     host="127.0.0.1",

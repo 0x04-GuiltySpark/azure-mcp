@@ -10,7 +10,7 @@ import httpx
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
-from tests.conftest import ACCESS_TOKEN, FIRST, synthetic_pem
+from tests.conftest import ACCESS_TOKEN, FIRST, account_payload, synthetic_pem
 
 # Allow for QEMU overhead when building and testing ARM64 images on AMD64 runners.
 STARTUP_TIMEOUT = 90.0
@@ -57,7 +57,7 @@ def stop(process):
         process.wait(timeout=SHUTDOWN_TIMEOUT)
 
 
-async def test_same_mcp_client_reconnects_after_actual_service_restart(profile_files, tmp_path):
+async def test_same_mcp_client_reconnects_after_actual_service_restart(admin, tmp_path):
     exports = tmp_path / "exports"
     exports.mkdir(mode=0o700)
     port = _free_port()
@@ -71,12 +71,11 @@ async def test_same_mcp_client_reconnects_after_actual_service_restart(profile_f
                 [
                     sys.executable,
                     "tests/http_service.py",
-                    str(profile_files),
                     str(exports),
                     str(port),
                 ],
                 cwd=project,
-                env=os.environ | {"PYTHONPATH": str(project)},
+                env=os.environ | admin.environment | {"PYTHONPATH": str(project)},
                 stdout=logs,
                 stderr=logs,
             )
@@ -209,8 +208,9 @@ async def test_same_mcp_client_reconnects_after_actual_service_restart(profile_f
                 )
                 assert not identity.isError
                 assert identity.structuredContent["pages"][0]["subscriptionId"] == FIRST
-                (profile_files / "certificates/reporter.pem").write_bytes(
-                    synthetic_pem(expired=True)
+                admin.vault.update(
+                    admin.vault.read().digest,
+                    lambda current: account_payload(synthetic_pem(expired=True)),
                 )
                 stop(process)
                 process = start()
@@ -224,17 +224,15 @@ async def test_same_mcp_client_reconnects_after_actual_service_restart(profile_f
                     refused.isError
                     and refused.structuredContent["error"]["code"] == "CERTIFICATE_EXPIRED"
                 )
-                assert (
-                    refused.structuredContent["warnings"][0]["renewal"]["config_file"]
-                    == "profiles.toml"
-                )
+                renewal = refused.structuredContent["warnings"][0]["renewal"]
+                assert renewal["certificate_label"] == "reporter"
         finally:
             if process is not None:
                 stop(process)
     assert (ACCESS_TOKEN + "1") not in log_path.read_text()
 
 
-async def test_streamable_http_get_sse_and_notifications_do_not_hang(profile_files, tmp_path):
+async def test_streamable_http_get_sse_and_notifications_do_not_hang(admin, tmp_path):
     exports = tmp_path / "exports"
     exports.mkdir(mode=0o700)
     port = _free_port()
@@ -243,12 +241,11 @@ async def test_streamable_http_get_sse_and_notifications_do_not_hang(profile_fil
         [
             sys.executable,
             "tests/http_service.py",
-            str(profile_files),
             str(exports),
             str(port),
         ],
         cwd=project,
-        env=os.environ | {"PYTHONPATH": str(project)},
+        env=os.environ | admin.environment | {"PYTHONPATH": str(project)},
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )

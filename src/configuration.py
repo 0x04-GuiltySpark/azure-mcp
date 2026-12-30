@@ -1,22 +1,28 @@
-"""Explicit subscription profiles and private certificate snapshots."""
+"""Settings and the Azure subscriptions received from the admin service."""
 
 import math
 import os
 import re
-import stat
-import tomllib
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from uuid import UUID
 
 from cryptography import x509
-from cryptography.hazmat.primitives import serialization
+from cryptography.exceptions import UnsupportedAlgorithm
+from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 
 from src.security import Redactor
+from src.transfer import InvalidResponse, VaultClient
 
-AZURE_DIRECTORY = Path("/config/.azure")
+SERVICE = "azure-mcp"
+ENV_PREFIX = "AZURE_MCP"
+SCHEMA_VERSION = 1
+AUTH_TYPE = "certificate_pem"
+PEM_MAX_BYTES = 65536
+NAME_PATTERN = re.compile(r"[A-Za-z0-9_-]{1,80}")
+LABEL_PATTERN = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9 _.-]{0,79}")
 EXPORT_DIR = Path("/tmp/azure-mcp")
 EXPORT_MAX_BYTES_CEILING = 4 * 1024**3
 EXPORT_TOTAL_MAX_BYTES_CEILING = 16 * 1024**3
@@ -43,16 +49,11 @@ def parse_bool(raw: str | None = None, *, env_var: str, default: bool = True) ->
     raise ValueError(f"{env_var} must be 'true' or 'false'.")
 
 
-def parse_export_dir(
-    raw: str | None = None,
-    *,
-    env_var: str = "AZURE_MCP_CLIENT_EXPORT_DIR",
-    default: Path = EXPORT_DIR,
-) -> Path:
-    value = os.environ.get(env_var, "") if raw is None else raw
-    value = value.strip()
+def parse_client_export_dir(raw: str | None = None) -> Path:
+    env_var = "AZURE_MCP_CLIENT_EXPORT_DIR"
+    value = (os.environ.get(env_var, "") if raw is None else raw).strip()
     if not value:
-        return default
+        return EXPORT_DIR
     path = Path(value)
     if not path.is_absolute() or ".." in path.parts:
         raise ValueError(f"{env_var} must be an absolute path without '..'.")
@@ -101,12 +102,16 @@ class Settings:
         values["enable_file_export"] = parse_bool(
             env_var="AZURE_MCP_ENABLE_FILE_EXPORT", default=True
         )
-        export_dir = parse_export_dir(env_var="AZURE_MCP_CONTAINER_EXPORT_DIR", default=EXPORT_DIR)
-        values["export_dir"] = export_dir
-        values["client_export_dir"] = parse_export_dir(
-            env_var="AZURE_MCP_CLIENT_EXPORT_DIR", default=export_dir
-        )
+        values["client_export_dir"] = parse_client_export_dir()
         return cls(**values)
+
+
+class InvalidEntry(ValueError):
+    """A rejected vault entry. Messages name the item and field, never the value."""
+
+    def __init__(self, message: str, field: str | None = None):
+        super().__init__(message)
+        self.field = field
 
 
 @dataclass(frozen=True)
@@ -117,7 +122,8 @@ class Profile:
     subscription_id: str
     certificate_data: bytes = field(repr=False)
     certificate_expires: str
-    certificate_file: str
+    certificate_label: str
+    certificate_thumbprint: str
 
     def metadata(self):
         remaining = (
@@ -131,7 +137,8 @@ class Profile:
             "client_id": self.client_id,
             "subscription_id": self.subscription_id,
             "certificate_expires": self.certificate_expires,
-            "certificate_file": self.certificate_file,
+            "certificate_label": self.certificate_label,
+            "certificate_thumbprint": self.certificate_thumbprint,
             "certificate_status": status,
             "certificate_days_remaining": days,
         }
@@ -147,13 +154,13 @@ class Profile:
                 "renewal": {
                     "guide": "README.md#renew-a-certificate",
                     "client_id": self.client_id,
-                    "config_file": "profiles.toml",
-                    "current_certificate_file": self.certificate_file,
+                    "certificate_label": self.certificate_label,
+                    "certificate_thumbprint": self.certificate_thumbprint,
                     "steps": [
                         "Keep the existing application, service principal and role assignments.",
-                        "Generate a new RSA key and certificate using unused filenames in certificates/; combine them into a new PEM and back it up securely.",
-                        f"Upload only the new public certificate: az ad app credential reset --id {self.client_id} --append --cert @certificates/<new-name>.crt --output none",
-                        f'Set certificate = "<new-name>.pem" in [profiles.{self.name}] in profiles.toml.',
+                        "Generate a new RSA key and certificate, combine them into one PEM file and back it up securely.",
+                        f"Add only the new public certificate to the Entra application: az ad app credential reset --id {self.client_id} --append --cert @<new-name>.crt --output none",
+                        f"In the admin service, replace the certificate for profile {self.name} with the new PEM file.",
                         "Close and reopen this profile; existing sessions retain their old certificate snapshot.",
                     ],
                 },
@@ -168,94 +175,146 @@ class Profile:
             )
 
 
-def read_private_file(directory: Path, relative: str):
-    descriptor = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+def register_pem(pem: str, redactor: Redactor) -> None:
+    """Register PEM material so whole, reformatted and partial copies are all redacted."""
+    redactor.register(pem)
+    for block in re.findall(r"-----BEGIN [^-]+-----(.*?)-----END [^-]+-----", pem, re.S):
+        lines = block.split()
+        redactor.register("".join(lines))
+        # Short final lines could match unrelated text.
+        redactor.register(*(line for line in lines if len(line) >= 16))
+
+
+def load_certificate(item: str, pem: str, redactor: Redactor) -> x509.Certificate:
+    """Validate a combined RSA private key and certificate and return the certificate."""
+    if not isinstance(pem, str) or not 0 < len(pem.encode()) <= PEM_MAX_BYTES:
+        raise InvalidEntry(
+            f"{item}: the PEM file is empty or larger than {PEM_MAX_BYTES} bytes.", "pem"
+        )
+    # Parsing errors can quote their input, so register it first and discard their text.
+    register_pem(pem, redactor)
     try:
-        for part in directory.parts[1:]:
-            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=descriptor)
-            os.close(descriptor)
-            descriptor = child
-        parts = relative.split("/")
-        for part in parts[:-1]:
-            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=descriptor)
-            os.close(descriptor)
-            descriptor = child
-        file_fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=descriptor)
-        with os.fdopen(file_fd, "rb") as stream:
-            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-                raise ValueError("Expected a regular configuration file.")
-            data = stream.read(65537)
-            if len(data) > 65536:
-                raise ValueError("Configuration file is too large.")
-            return data
-    finally:
-        os.close(descriptor)
+        certificate = x509.load_pem_x509_certificate(pem.encode())
+    except ValueError:
+        raise InvalidEntry(f"{item}: the PEM file has no valid certificate.", "pem") from None
+    try:
+        key = serialization.load_pem_private_key(pem.encode(), password=None)
+    except (ValueError, TypeError, UnsupportedAlgorithm):
+        raise InvalidEntry(f"{item}: the PEM file has no unencrypted private key.", "pem") from None
+    public_key = certificate.public_key()
+    if not isinstance(key, rsa.RSAPrivateKey) or not isinstance(public_key, rsa.RSAPublicKey):
+        raise InvalidEntry(f"{item}: the private key and certificate must use RSA.", "pem")
+    if key.public_key().public_numbers() != public_key.public_numbers():
+        raise InvalidEntry(f"{item}: the private key does not match the certificate.", "pem")
+    return certificate
+
+
+def empty_payload() -> dict:
+    return {"schema_version": SCHEMA_VERSION, "profiles": {}}
+
+
+def parse_payload(payload: dict, redactor: Redactor) -> dict[str, Profile]:
+    """Validate vault contents and return usable profiles.
+
+    Profiles with an unknown sign-in type are skipped so a newer admin service can add them.
+    """
+    if payload.get("schema_version") != SCHEMA_VERSION:
+        raise InvalidEntry("The vault schema version is not supported.")
+    entries = payload.get("profiles")
+    if not isinstance(entries, dict):
+        raise InvalidEntry("The vault has no valid profiles section.")
+    profiles = {}
+    for name, entry in entries.items():
+        if not NAME_PATTERN.fullmatch(name):
+            raise InvalidEntry("Names use 1 to 80 letters, digits, hyphens or underscores.", "name")
+        item = f"Profile {name}"
+        auth = entry.get("auth") if isinstance(entry, dict) else None
+        if not isinstance(auth, dict) or not isinstance(auth.get("type"), str):
+            raise InvalidEntry(f"{item}: sign-in type is missing.")
+        if auth["type"] != AUTH_TYPE:
+            continue
+        if set(entry) - {"updated_at"} != {"tenant_id", "client_id", "subscription_id", "auth"}:
+            raise InvalidEntry(f"{item}: fields do not match its type.")
+        if set(auth) - {"updated_at"} != {"type", "pem", "label"}:
+            raise InvalidEntry(f"{item}: certificate fields do not match its type.")
+        for key in ("tenant_id", "client_id", "subscription_id"):
+            try:
+                valid = str(UUID(entry[key])) == entry[key]
+            except (ValueError, TypeError, AttributeError):
+                valid = False
+            if not valid:
+                raise InvalidEntry(f"{item}: {key} must be a lowercase UUID.", key)
+        if not isinstance(auth["label"], str) or not LABEL_PATTERN.fullmatch(auth["label"]):
+            raise InvalidEntry(
+                f"{item}: the certificate label must be 1 to 80 letters, digits, spaces, dots, hyphens or underscores.",
+                "label",
+            )
+        certificate = load_certificate(item, auth["pem"], redactor)
+        profiles[name] = Profile(
+            name,
+            entry["tenant_id"],
+            entry["client_id"],
+            entry["subscription_id"],
+            auth["pem"].encode(),
+            certificate.not_valid_after_utc.isoformat(),
+            auth["label"],
+            certificate.fingerprint(hashes.SHA256()).hex(),
+        )
+    return profiles
 
 
 class Profiles:
-    def __init__(self, redactor: Redactor, directory: Path = AZURE_DIRECTORY):
-        self.directory = directory
-        self.redactor = redactor
+    """Profiles pulled from the admin service each time they are listed or opened."""
 
-    def read(self):
+    def __init__(self, redactor: Redactor, client: VaultClient):
+        self.redactor = redactor
+        self.client = client
+
+    def load(self) -> tuple[dict[str, Profile], list[dict]]:
+        """Return current profiles and any warnings about where they came from."""
         try:
-            config = tomllib.loads(read_private_file(self.directory, "profiles.toml").decode())
-            if set(config) != {"profiles"} or not config["profiles"]:
-                raise ValueError
-            profiles = {}
-            for name, data in config["profiles"].items():
-                if not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", name) or set(data) != {
-                    "tenant_id",
-                    "client_id",
-                    "subscription_id",
-                    "certificate",
-                }:
-                    raise ValueError
-                for key in ("tenant_id", "client_id", "subscription_id"):
-                    if str(UUID(data[key])) != data[key]:
-                        raise ValueError
-                if not re.fullmatch(
-                    r"[A-Za-z0-9_-][A-Za-z0-9_.-]{0,120}\.pem", data["certificate"]
-                ):
-                    raise ValueError
-                pem = read_private_file(self.directory, f"certificates/{data['certificate']}")
-                self.redactor.register(pem.decode())
-                # Register the raw PEM bodies too, before parsing errors can be logged.
-                for block in re.findall(
-                    r"-----BEGIN [^-]+-----(.*?)-----END [^-]+-----", pem.decode(), re.S
-                ):
-                    self.redactor.register("".join(block.split()))
-                cert = x509.load_pem_x509_certificate(pem)
-                key = serialization.load_pem_private_key(pem, password=None)
-                if (
-                    not isinstance(key, rsa.RSAPrivateKey)
-                    or key.public_key().public_numbers() != cert.public_key().public_numbers()
-                ):
-                    raise ValueError
-                now = datetime.now(UTC)
-                if now < cert.not_valid_before_utc:
-                    raise ValueError
-                profiles[name] = Profile(
-                    name,
-                    data["tenant_id"],
-                    data["client_id"],
-                    data["subscription_id"],
-                    pem,
-                    cert.not_valid_after_utc.isoformat(),
-                    f"certificates/{data['certificate']}",
-                )
-            return profiles
-        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            pulled = self.client.pull()
+        except InvalidResponse:
             raise ServiceError(
                 "CONFIGURATION_ERROR",
-                "Cannot read valid Azure profiles and matching RSA PEM certificates from the dedicated configuration directory.",
+                "The admin service rejected this service's request or returned an invalid response; check the admin URL and shared secret on both services.",
             ) from None
+        warnings = []
+        if not pulled.available:
+            warnings.append(
+                {
+                    "code": "VAULT_UNAVAILABLE",
+                    "message": "The admin service is unavailable; showing the last accounts received, if any.",
+                    "last_pulled_at": pulled.pulled_at,
+                }
+            )
+        if pulled.payload is None:
+            return {}, warnings
+        try:
+            profiles = parse_payload(pulled.payload, self.redactor)
+        except InvalidEntry:
+            raise ServiceError(
+                "CONFIGURATION_ERROR",
+                "The admin service returned accounts this version cannot use.",
+            ) from None
+        if not profiles:
+            warnings.append(
+                {
+                    "code": "VAULT_EMPTY",
+                    "message": "No usable profiles are configured; add one in the admin service.",
+                }
+            )
+        return profiles, warnings
 
-    def select(self, name: str):
-        profiles = self.read()
+    def read(self) -> dict[str, Profile]:
+        return self.load()[0]
+
+    def select(self, name: str) -> Profile:
+        profiles, warnings = self.load()
         if name not in profiles:
             raise ServiceError(
                 "INVALID_PROFILE",
                 "Select a named profile from azure_list_profiles; there is no default identity.",
+                **({"warnings": warnings} if warnings else {}),
             )
         return profiles[name]
